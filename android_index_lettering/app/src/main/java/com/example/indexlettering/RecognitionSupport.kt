@@ -13,6 +13,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.round
 
 object RecognitionSupport {
     fun buildPage(name: String, width: Int, height: Int, result: RecognitionResult): PageIndex {
@@ -71,8 +72,120 @@ object RecognitionSupport {
 
         bubbles.removeAll { bubble -> columns.none { it.bubbleId == bubble.id } }
         normalizeBubbleDirections(name, bubbles, columns)
+        // 章节末尾作者名单这类「左右并排多栏」：识别会把左栏/右栏当成同一气泡内的多个横排，
+        // 导致渲染时挤成一团、充满/改字体后又乱。这里在数据源头把它们合并成「一行横排 + 空格分隔」，
+        // 使其本质上是普通横排，后续任何横排编辑都不会出错。
+        mergeSideBySideColumns(bubbles, columns)
         refineBubbleBoxes(name, bubbles, columns, width, height)
         return PageIndex(name, width, height, columns, bubbles)
+    }
+
+    /**
+     * 把「同一气泡内 y 中心相近、且 x 范围明显分离的多个横排」合并成每行一个横排列，
+     * 文字中间用普通空格撑开左右栏，整体变成普通横排；字号统一为行高。
+     * 检测条件同时要求 y 相近 + x 分离，避免误伤正常的上下多行气泡。
+     */
+    private fun mergeSideBySideColumns(
+        bubbles: MutableList<BubbleItem>, columns: MutableList<ColumnItem>
+    ) {
+        val rewritten = mutableListOf<ColumnItem>()
+        bubbles.forEach { bubble ->
+            val rows = columns.filter {
+                it.bubbleId == bubble.id && !it.direction.startsWith("vertical")
+            }
+            if (rows.size < 2) {
+                rewritten.addAll(columns.filter { it.bubbleId == bubble.id })
+                return@forEach
+            }
+            data class Cy(val y: Float, val h: Float, val col: ColumnItem)
+            val items = rows.map { c ->
+                Cy((c.bbox[1] + c.bbox[3]) / 2f, maxOf(4f, c.bbox[3] - c.bbox[1]), c)
+            }.sortedBy { it.y }
+
+            // 按 y 中心聚类成视觉行
+            val groups = mutableListOf<MutableList<ColumnItem>>()
+            val groupY = mutableListOf<Float>()
+            val groupH = mutableListOf<Float>()
+            items.forEach { it2 ->
+                var idx = -1
+                for (g in groupY.indices) {
+                    if (kotlin.math.abs(it2.y - groupY[g]) < groupH[g] / 3f) { idx = g; break }
+                }
+                if (idx < 0) {
+                    groups.add(mutableListOf(it2.col)); groupY.add(it2.y); groupH.add(it2.h)
+                } else {
+                    groups[idx].add(it2.col)
+                }
+            }
+            val hasSideBySide = groups.any { it.size >= 2 }
+            if (!hasSideBySide) {
+                rewritten.addAll(columns.filter { it.bubbleId == bubble.id })
+                return@forEach
+            }
+
+            // 整组统一字号：合并后每行本质就是普通横排，字号应复用横排自身的自动字号算法
+            // （OverlayView.fontSize 横排分支 = 行高 × 1.1），而不是各行按自己行高各算各的（会大小不一）。
+            //
+            // 基准行：综合三条件挑最合适的一行——中文汉字最多(优先)、英文最少、插入空格最少。
+            // 英文没有字距、占格窄，本质是空格不是文字，所以英文多的行不适合当基准；
+            // 越是"中文多、英文少、空格少"的行，框高越贴近真实文字高度。
+            // 注意：这里只决定「选哪一行」，选中后字号该怎么算还怎么算，英文/空格宽度一律不改。
+            data class RowInfo(val hanCount: Int, val latinCount: Int, val spaceCount: Int, val rowH: Float)
+            val infos = groups.map { g ->
+                val ms = g.sortedBy { it.bbox[0] }
+                val rowText = ms.joinToString("") { it.text }
+                val hanCount = rowText.count { it in '\u4E00'..'\u9FFF' }
+                val latinCount = rowText.count { TextUnits.isLatin(it) }
+                val spaceCount = rowText.count { it == ' ' }
+                val rowH = ms.maxOf { it.bbox[3] - it.bbox[1] }
+                RowInfo(hanCount, latinCount, spaceCount, rowH)
+            }
+            // 排序：中文多优先 → 英文少 → 空格少；取最合适的一行当基准。
+            val best = infos.withIndex().sortedWith(
+                compareByDescending<IndexedValue<RowInfo>> { it.value.hanCount }
+                    .thenBy { it.value.latinCount }
+                    .thenBy { it.value.spaceCount }
+            ).first()
+            val baseRowH = best.value.rowH
+            val unifiedFontSize = maxOf(10, round(baseRowH * 1.1f).toInt())
+
+            groups.forEach { group ->
+                val members = group.sortedBy { it.bbox[0] }
+                val fontSize = unifiedFontSize
+                // 段间统一只用半角空格：按字体实测空格宽（≈0.225 格）算个数，不含字距，
+                // 这样调字距时所有段间距都不变、且距离更精准。混用全角会随时字距忽长忽短。
+                val asciiSpaceW = maxOf(1f, fontSize * TextUnits.ASCII_SPACE_RATIO)
+                val parts = mutableListOf<String>()
+                for (i in members.indices) {
+                    parts.add(members[i].text)
+                    if (i < members.lastIndex) {
+                        val gap = members[i + 1].bbox[0] - members[i].bbox[2]
+                        val nSpaces = maxOf(1, round(gap / asciiSpaceW).toInt())
+                        parts.add(" ".repeat(nSpaces))
+                    }
+                }
+                val head = members.first()
+                val merged = head.copy(
+                    columnIndex = 0,
+                    direction = "horizontal_left_to_right",
+                    bbox = floatArrayOf(
+                        members.minOf { it.bbox[0] }, members.minOf { it.bbox[1] },
+                        members.maxOf { it.bbox[2] }, members.maxOf { it.bbox[3] }
+                    ),
+                    text = parts.joinToString(""),
+                    chars = mutableListOf(),
+                    fontSize = fontSize,
+                    charSpacing = 0,
+                    lineSpacing = 0,
+                    offsetX = 0,
+                    offsetY = 0,
+                    bboxLaidOut = false
+                )
+                rewritten.add(merged)
+            }
+        }
+        columns.clear()
+        columns.addAll(rewritten)
     }
 
     /**

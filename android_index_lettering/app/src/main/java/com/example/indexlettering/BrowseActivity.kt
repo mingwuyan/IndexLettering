@@ -95,7 +95,8 @@ class BrowseActivity : AppCompatActivity() {
         val document: DocumentFile,
         val label: String,
         val target: BrowseFile?,
-        val folder: String = ""  // 相对子目录（数据管理按此分组折叠）
+        val folder: String = "",  // 相对子目录（数据管理按此分组折叠）
+        val relPath: String = ""  // 该文件相对文件夹根的路径（物理直查定位用）
     )
     private data class PageCacheKey(
         val name: String,
@@ -327,6 +328,11 @@ class BrowseActivity : AppCompatActivity() {
         imageNameText = findViewById(R.id.imageName)
         statusText = findViewById(R.id.browseStatus)
         batchStatusText = findViewById(R.id.browseBatchStatus)
+        // 底部日志框可点：直接打开日志弹窗，快速查看完整日志。
+        statusText.isClickable = true
+        statusText.setOnClickListener { showLogDialog() }
+        batchStatusText.isClickable = true
+        batchStatusText.setOnClickListener { showLogDialog() }
         btnCancelBatch = findViewById(R.id.btnCancelBatch)
         btnCancelBatch.setOnClickListener {
             batchCancelled.set(true)
@@ -479,7 +485,8 @@ class BrowseActivity : AppCompatActivity() {
                 "批量翻译",
                 onConfirm = { indices, mode -> translateBatch(indices, force = mode == 1) },
                 dualActions = "增量翻译" to "重新翻译",
-                hint = "增量翻译：跳过已有译文的图片；重新翻译：全部重跑并覆盖"
+                hint = "增量翻译：跳过已有译文；重新翻译：全部重跑覆盖；增量繁转简：对中文占比不足被跳过的页强制转简（纯本地、快）",
+                thirdAction = "增量繁转简" to { indices -> simplifyBatch(indices) }
             )
         }
         findViewById<Button>(R.id.btnTranslateBatch).setOnLongClickListener {
@@ -605,17 +612,6 @@ class BrowseActivity : AppCompatActivity() {
         }
     }
 
-    /** 打印清单内容（<=300 项全打；超过则打前后各 40 项），供启动/写入时核对清单内容。 */
-    private fun dumpFileList(label: String, paths: Collection<String>) {
-        val all = paths.toList()
-        val body = if (all.size <= 300) {
-            all.joinToString("\n  ")
-        } else {
-            (all.take(40).map { "[前]$it" } + all.takeLast(40).map { "[后]$it" }).distinct().joinToString("\n  ")
-        }
-        InpaintLogger.add("清单读取", "$label (共${all.size}项):\n  $body")
-    }
-
     /** 清单有增删改时置脏标记，并延迟合并刷盘；批量结束/退出/切文件夹会立即 flush。 */
     private val fileListDirty = java.util.concurrent.atomic.AtomicBoolean(false)
     private val listSyncExecutor = Executors.newSingleThreadExecutor()
@@ -642,13 +638,11 @@ class BrowseActivity : AppCompatActivity() {
         val rootPath = folderRootUri?.let { treeUriToPhysicalPath(it) }
         val root = rootPath?.let { File(it) }
         val paths = synchronized(folderFileIndex) { folderFileIndex.keys.toList() }.sorted()
-        val cacheFile = root?.let { fileListCacheFile(it) }
         if (root == null) {
             InpaintLogger.add("文件缓存", "flush 失败: 物理根为空，无法写 txt")
             return
         }
         writeFileListCache(root, paths)
-        InpaintLogger.add("清单写入", "只存图片: 已写 ${paths.size} 张到 txt, 目标=${cacheFile?.absolutePath}")
     }
 
     private data class CacheBuildResult(
@@ -799,12 +793,6 @@ class BrowseActivity : AppCompatActivity() {
         // 第一步：读缓存清单（物理 File，毫秒级），重建，命中则主线程立即显示第一张图
         val cached = readFileListCache(physicalRoot)
         val tRead = System.currentTimeMillis()
-        // 生命周期日志：打开文件夹时打印从 txt 读到的图片清单（数量 + 内容）
-        InpaintLogger.add(
-            "清单读取",
-            "打开文件夹: 物理根=${physicalRoot?.absolutePath}, txt读入=${cached?.size ?: 0} 张图片"
-        )
-        if (!cached.isNullOrEmpty()) dumpFileList("清单读取[读到内容]", cached)
         var cacheResult: CacheBuildResult? = null
         // 只有拿到物理根（全部文件权限）才走缓存秒开：文档全部用 fromFile，读写行为统一可写。
         if (!cached.isNullOrEmpty() && physicalRoot != null) {
@@ -820,13 +808,6 @@ class BrowseActivity : AppCompatActivity() {
             runOnUiThread {
                 if (token != folderScanToken) return@runOnUiThread
                 applyFolderData(cacheResult, tree, treeUri, scanName)
-                val tShow = System.currentTimeMillis()
-                InpaintLogger.add(
-                    "启动加载",
-                    "秒开显示 ${cacheResult.sorted.size} 张（来自txt旧清单）| " +
-                        "定位uri=${tTree - tStart}ms, 转路径=${tPath - tTree}ms, " +
-                        "读清单=${tRead - tPath}ms, 重建=${tBuild - tRead}ms, 应用显示=${tShow - tBuild}ms"
-                )
             }
         } else {
             statusText.text = "正在扫描文件夹，请稍候…"
@@ -837,7 +818,6 @@ class BrowseActivity : AppCompatActivity() {
         }
 
         scanExecutor.execute {
-            InpaintLogger.add("后台扫描", "启动完整扫描 token=$token")
             // 第二步：后台完整扫描（权威结果），走独立线程，绝不阻塞切图解码
             folderFileIndex = Collections.synchronizedMap(HashMap())
             val images = mutableListOf<BrowseFile>()
@@ -902,16 +882,8 @@ class BrowseActivity : AppCompatActivity() {
             fileListDirty.set(false)
 
             val cacheHit = cacheResult != null
-            val oldCount = cached?.size ?: 0
-            val newCount = freshPaths.size
             val changed = !cacheHit || cached == null || cached.toSet() != freshPaths.toSet()
             val batchRunning = try { btnCancelBatch.visibility == android.view.View.VISIBLE } catch (_: Throwable) { false }
-            // 生命周期日志：扫描到多少张、与旧清单增减、是否更新前台
-            InpaintLogger.add(
-                "后台扫描",
-                "扫到 ${newCount} 张图片（txt旧清单 ${oldCount} 张，变化 ${newCount - oldCount}）| " +
-                    "有差异=$changed, 批量中=$batchRunning"
-            )
 
             runOnUiThread {
                 if (token != folderScanToken) return@runOnUiThread
@@ -919,10 +891,9 @@ class BrowseActivity : AppCompatActivity() {
                     changed && !batchRunning -> {
                         val fresh = CacheBuildResult(sorted, baseMap, indexFiles, translatedFiles, archives, freshPaths.size)
                         applyFolderData(fresh, tree, treeUri, scanName)
-                        InpaintLogger.add("后台扫描", "→ 静默更新前台: ${cacheResult?.sorted?.size ?: 0} 张 → ${sorted.size} 张")
                     }
                     cacheHit && !changed -> {
-                        InpaintLogger.add("后台扫描", "→ 清单一致(${newCount}张)，不刷新前台")
+                        // 清单一致，不刷新，避免打断用户当前浏览/编辑
                     }
                     !cacheHit && items.isEmpty() -> {
                         toast("文件夹里没有图片")
@@ -949,7 +920,8 @@ class BrowseActivity : AppCompatActivity() {
         val root = physicalRoot() ?: return null
         val img = File(root, rel)
         val dir = img.parentFile ?: return null
-        return File(dir, fileName)
+        // fileName 只取最末段纯文件名，杜绝调用方误传带子目录的名字而多拼一层路径。
+        return File(dir, fileName.substringAfterLast('/'))
     }
 
     /** BrowseFile 的同级文件物理路径。 */
@@ -1036,7 +1008,9 @@ class BrowseActivity : AppCompatActivity() {
     /** 原文 json 的 DocumentFile：按图片 relPath 直接拼物理路径，不查清单。 */
     private fun findIndexDocument(name: String): DocumentFile? {
         indexDocuments[name]?.takeIf { it.exists() }?.let { return it }
-        val base = baseName(name)
+        // name 是 relPath（可能含子目录），baseName 必须从纯文件名取，不能带目录前缀。
+        // 否则 physicalSiblingForRel 定位到图片目录后再拼 "$base.json" 会多一层目录。
+        val base = baseName(name.substringAfterLast('/'))
         val file = physicalSiblingForRel(name, "$base.json")?.takeIf { it.isFile }
             ?: return null
         return DocumentFile.fromFile(file)
@@ -1046,16 +1020,22 @@ class BrowseActivity : AppCompatActivity() {
      * 原文 json：物理直查（图片名.json），带格式校验；找不到就是没有。
      * 保留内存缓存与 zip 归档兜底。
      */
-    private fun getIndexJson(name: String): String? {
-        if (indexCache.containsKey(name)) return indexCache[name]
-        val base = baseName(name)
+    private fun getIndexJson(name: String): String {
+        // 缓存只放真实读到的 json 内容，绝不写入 null / 空串，避免污染内存、也避免
+        // 「containsKey 命中一个 null 就永久读不到磁盘文件」的问题。没有原文就返回空串，
+        // 下次切图仍会重新读磁盘，文件一旦出现立即可见。
+        indexCache[name]?.let { if (it.isNotBlank()) return it }
+        // name 是 relPath（可能含子目录），baseName 必须从纯文件名取。
+        // 原文读到 0 字节的根因：baseName(relPath) 带上了目录前缀，
+        // 再经 physicalSiblingForRel 拼接后多一层目录，永远定位不到磁盘文件。
+        val base = baseName(name.substringAfterLast('/'))
         val text = readJsonSafe(physicalSiblingForRel(name, "$base.json"))
         if (text != null) {
             indexCache[name] = text
             return text
         }
         val stem = name.substringBeforeLast('.')
-        if (stem != name && indexCache.containsKey(stem)) return indexCache[stem]
+        if (stem != name) indexCache[stem]?.let { if (it.isNotBlank()) return it }
         for (archive in archiveDocuments) {
             val archiveMap = archiveIndexCache.getOrPut(archive.uri) { readZipIndexes(archive.uri) }
             archiveMap[name]?.let {
@@ -1069,8 +1049,7 @@ class BrowseActivity : AppCompatActivity() {
                 }
             }
         }
-        indexCache[name] = null
-        return null
+        return ""
     }
 
     private fun decodeImage(uri: Uri): Bitmap? {
@@ -1350,22 +1329,23 @@ class BrowseActivity : AppCompatActivity() {
         val intent = Intent(this, MainActivity::class.java)
         if (items.isNotEmpty()) {
             val item = items[currentIndex]
-            if (currentJson.isEmpty()) currentJson = getIndexJson(item.relPath) ?: ""
+            if (currentJson.isEmpty()) currentJson = getIndexJson(item.relPath)
             val pageJson = overlay.page?.let { IndexParser.toJson(it) } ?: currentJson
             val imageUris = items.map { it.document.uri.toString() }.toTypedArray()
             val imageNames = items.map { it.name }.toTypedArray()
+            val imageRelPaths = items.map { it.relPath }.toTypedArray()
+            // 只读浏览界面已有的缓存，不触发磁盘 IO：缓存没有就填空串，
+            // 编辑界面切到那张时再按物理路径按需读，避免进编辑界面时全量读几百张 json 卡死。
             val originalJsons = items.map { entry ->
-                if (entry.relPath == item.relPath && indexMode == IndexMode.ORIGINAL && pageJson.isNotBlank()) {
-                    pageJson
-                } else {
-                    getIndexJson(entry.relPath) ?: ""
+                when {
+                    entry.relPath == item.relPath && indexMode == IndexMode.ORIGINAL && pageJson.isNotBlank() -> pageJson
+                    else -> indexCache[entry.relPath]?.takeIf { it.isNotBlank() } ?: ""
                 }
             }.toTypedArray()
             val translatedJsons = items.map { entry ->
-                if (entry.relPath == item.relPath && indexMode == IndexMode.TRANSLATED && pageJson.isNotBlank()) {
-                    pageJson
-                } else {
-                    translatedIndexText(entry) ?: ""
+                when {
+                    entry.relPath == item.relPath && indexMode == IndexMode.TRANSLATED && pageJson.isNotBlank() -> pageJson
+                    else -> translatedIndexCache[entry.relPath]?.takeIf { it.isNotBlank() } ?: ""
                 }
             }.toTypedArray()
             val originalIndexUris = items.map { entry ->
@@ -1374,14 +1354,27 @@ class BrowseActivity : AppCompatActivity() {
             val translatedIndexUris = items.map { entry ->
                 translatedIndexDocument(entry)?.uri?.toString() ?: ""
             }.toTypedArray()
+            // 并列拼出 json 的物理绝对路径：编辑界面保存时优先按物理路径直写，
+            // 避免 file:// uri 用 contentResolver.openOutputStream("wt") 覆盖失败（子文件夹会退回另存弹窗）。
+            val originalIndexPaths = items.map { entry ->
+                val base = baseName(entry.name)
+                physicalSiblingForRel(entry.relPath, "$base.json")?.absolutePath ?: ""
+            }.toTypedArray()
+            val translatedIndexPaths = items.map { entry ->
+                val base = baseName(entry.name)
+                physicalSiblingForRel(entry.relPath, "${base}_译文.json")?.absolutePath ?: ""
+            }.toTypedArray()
             val modeValue = indexMode.value
             EditorSession.apply {
                 this.imageUris = imageUris
                 this.imageNames = imageNames
+                this.imageRelPaths = imageRelPaths
                 this.originalJsons = originalJsons
                 this.translatedJsons = translatedJsons
                 this.originalIndexUris = originalIndexUris
                 this.translatedIndexUris = translatedIndexUris
+                this.originalIndexPaths = originalIndexPaths
+                this.translatedIndexPaths = translatedIndexPaths
                 this.position = currentIndex
                 this.indexMode = modeValue
             }
@@ -2474,12 +2467,14 @@ class BrowseActivity : AppCompatActivity() {
         return doc
     }
 
-    private fun translatedIndexText(item: BrowseFile): String? {
-        if (translatedIndexCache.containsKey(item.relPath)) return translatedIndexCache[item.relPath]
+    private fun translatedIndexText(item: BrowseFile): String {
+        // 与原文同样：缓存只放真实读到的内容，没有译文就返回空串、不污染内存，
+        // 下次切图重新读磁盘，译文文件一旦出现立即可见。
+        translatedIndexCache[item.relPath]?.let { if (it.isNotBlank()) return it }
         val base = baseName(item.name)
         val text = readJsonSafe(physicalSiblingOf(item, "${base}_译文.json"))
-        translatedIndexCache[item.relPath] = text
-        return text
+        if (text != null) translatedIndexCache[item.relPath] = text
+        return text ?: ""
     }
 
     private fun preloadIndex(item: BrowseFile) {
@@ -2780,6 +2775,52 @@ class BrowseActivity : AppCompatActivity() {
         }
     }
 
+    /** 点底部状态栏日志框：直接打开日志弹窗，快速查看运行日志（与编辑界面日志入口一致）。 */
+    private fun showLogDialog() {
+        val path = InpaintLogger.logPath()
+        val textView = TextView(this).apply {
+            text = "详细日志文件：\n$path\n\n${InpaintLogger.text()}"
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(24, 16, 24, 16)
+        }
+        val scrollView = ScrollView(this).apply { addView(textView) }
+        AlertDialog.Builder(this)
+            .setTitle("擦除日志（完整版已写文件）")
+            .setView(scrollView)
+            .setNeutralButton("复制路径") { _, _ ->
+                val manager = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                manager.setPrimaryClip(android.content.ClipData.newPlainText("日志路径", path))
+                toast("日志路径已复制")
+            }
+            .setNegativeButton("清空") { _, _ ->
+                InpaintLogger.clear()
+                toast("界面日志已清空，文件日志保留")
+            }
+            .setPositiveButton("关闭", null)
+            .show()
+    }
+
+    /**
+     * 字管理栏展开时压缩底部状态栏（日志区）高度，给字管理按钮腾位置，
+     * 避免整条底部栏把图片下沿遮住。开关按钮、图片缩放都不动。
+     * - 压缩 statusBar 上下内边距（6dp → 1dp）
+     * - 隐藏下排批量日志行（有内容时才显示，收起后按文本是否为空恢复）
+     */
+    private fun applyStatusBarCompact(compact: Boolean) {
+        val bar = findViewById<android.view.View>(R.id.statusBar) ?: return
+        val d = resources.displayMetrics.density
+        val normal = (6 * d).toInt()
+        val tight = (1 * d).toInt()
+        bar.setPadding(bar.paddingLeft, if (compact) tight else normal, bar.paddingRight, if (compact) tight else normal)
+        if (compact) {
+            batchStatusText.visibility = android.view.View.GONE
+        } else {
+            batchStatusText.visibility =
+                if (batchStatusText.text.isNullOrEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+        }
+    }
+
     /** 顶部字管理栏：展开时显示所有气泡框+字号，并提供字号阈值与三类删除 */
     private fun setupFontToolBar() {
         fontToolBar = findViewById(R.id.fontToolBar)
@@ -2788,12 +2829,17 @@ class BrowseActivity : AppCompatActivity() {
         val btnDelBigCur = findViewById<Button>(R.id.btnDeleteBigCurrent)
         val btnDelBigAll = findViewById<Button>(R.id.btnDeleteBigAll)
         val btnDelPage = findViewById<Button>(R.id.btnDeleteWholePage)
-        btnThreshold.text = "字号 ${bigFontThreshold.toInt()}"
+        val btnDelImage = findViewById<Button>(R.id.btnDeleteImage)
+        // 本方法在 onCreate 中早于 bigFontThreshold 从 AppPrefs 读入执行，
+        // 直接用字段会拿到声明默认值 60，导致按钮显示 60、点开对话框却是已保存的值。
+        // 这里直接读已保存设置，保证一启动就显示真实阈值。
+        btnThreshold.text = "字号 ${AppPrefs.bigFontThreshold(this).toInt()}"
 
         btnToggleFontTool.setOnClickListener {
             fontToolOpen = !fontToolOpen
             fontToolBar.visibility = if (fontToolOpen) android.view.View.VISIBLE else android.view.View.GONE
             btnToggleFontTool.text = if (fontToolOpen) "字管理 ▾" else "字管理 ▴"
+            applyStatusBarCompact(fontToolOpen)
             overlay.showAllBubbleFrames = fontToolOpen
             overlay.invalidate()
         }
@@ -2832,6 +2878,23 @@ class BrowseActivity : AppCompatActivity() {
             }.start()
         }
 
+        // 通用批处理：deleter 决定对每张图执行哪种删除，供"删非中文气泡"等复用。
+        fun runDeleteCustom(itemsToProcess: List<BrowseFile>, label: String, deleter: (BrowseFile) -> Int) {
+            if (itemsToProcess.isEmpty()) { toast("没有可处理的图片"); return }
+            Thread {
+                var totalDeleted = 0
+                itemsToProcess.forEachIndexed { i, item ->
+                    if (batchCancelled.get()) return@forEachIndexed
+                    totalDeleted += deleter(item)
+                    setBatchStatus("$label ${i + 1}/${itemsToProcess.size}")
+                }
+                runOnUiThread {
+                    showCurrent()
+                    toast("$label 完成：删除 $totalDeleted 个气泡")
+                }
+            }.start()
+        }
+
         btnDelBigCur.setOnClickListener {
             val item = currentItem() ?: return@setOnClickListener
             runDelete(listOf(item), 0, "删大字(本页)")
@@ -2841,7 +2904,30 @@ class BrowseActivity : AppCompatActivity() {
             runDelete(listOf(item), 1, "删整页")
         }
         btnDelBigAll.setOnClickListener {
-            runDelete(items, 0, "删大字(全部)")
+            // 全部删除影响整个文件夹，必须先二次确认，避免误触造成大范围破坏。
+            AlertDialog.Builder(this)
+                .setTitle("删大字(全部)")
+                .setMessage("确定删除全部：删除全部 ${items.size} 张图里超出字号阈值的气泡。\n删非中文气泡：删除整段文字里一个中文都没有的气泡（网址、日文假名等），有一个中文就保留。两者都会原文译文按相同位置同步删，影响整个文件夹。")
+                .setPositiveButton("确定删除全部") { _, _ ->
+                    runDelete(items, 0, "删大字(全部)")
+                }
+                .setNeutralButton("删非中文气泡") { _, _ ->
+                    runDeleteCustom(items, "删非中文气泡") { item -> deleteNonChineseBubblesForImage(item) }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+
+        btnDelImage.setOnClickListener {
+            val item = currentItem() ?: return@setOnClickListener
+            AlertDialog.Builder(this)
+                .setTitle("删除图片")
+                .setMessage("确定删除图片「${item.name}」及其原文、译文、备份等关联文件？删除后不可恢复。")
+                .setPositiveButton("确定删除") { _, _ ->
+                    deleteCurrentImage(item)
+                }
+                .setNegativeButton("取消", null)
+                .show()
         }
 
         // 气泡框旁的删除按钮：删单个气泡（原文译文同步）
@@ -2876,7 +2962,10 @@ class BrowseActivity : AppCompatActivity() {
         // 双操作按钮模式：第一项=温和（增量），第二项=强制（覆盖重跑），分别以 mode=0/1 回调。
         // 不传时保持原来的单个"开始"按钮，供批量擦除/上色沿用。
         dualActions: Pair<String, String>? = null,
-        hint: String = ""
+        hint: String = "",
+        // 第三个操作按钮（放在自定义视图底部）：AlertDialog 标准三按钮已被 取消/中性/确定 占满，
+        // 需要第三个并列操作时用它。回调拿到与 onConfirm 相同的 indices。
+        thirdAction: Pair<String, (List<Int>) -> Unit>? = null
     ) {
         if (items.isEmpty()) {
             toast("请先选择文件夹")
@@ -2944,6 +3033,17 @@ class BrowseActivity : AppCompatActivity() {
             }
             addView(radioGroup)
             addView(input)
+            if (thirdAction != null) {
+                addView(Button(this@BrowseActivity).apply {
+                    tag = "batch_third_action"
+                    text = thirdAction.first
+                    textSize = 14f
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = (10 * resources.displayMetrics.density).toInt() }
+                })
+            }
         }
         fun collectIndices(): List<Int> = when (checked) {
             0 -> items.indices.toList()
@@ -2967,7 +3067,17 @@ class BrowseActivity : AppCompatActivity() {
         } else {
             builder.setPositiveButton("开始") { _, _ -> submit(selectedMode) }
         }
-        builder.show()
+        val dialog = builder.show()
+        if (thirdAction != null) {
+            box.findViewWithTag<Button>("batch_third_action")?.setOnClickListener {
+                val idxs = collectIndices()
+                if (idxs.isEmpty()) toast("当前位置之后没有图片")
+                else {
+                    dialog.dismiss()
+                    thirdAction.second(idxs)
+                }
+            }
+        }
     }
 
     /**
@@ -3103,6 +3213,92 @@ class BrowseActivity : AppCompatActivity() {
         translatedIndexCache[item.relPath] = translatedJsonText
         InpaintLogger.add("繁转简", "${item.name} 已逐列转简（保持原分列/位置），保存译文")
         return true
+    }
+
+    /**
+     * 强制繁→简（增量繁转简用）：不经过 shouldAutoSimplify 的 60% 中文阈值判断，
+     * 对任意原文直接逐列转简并写译文 json/txt，保持原分列/位置不变。
+     * 供「批量翻译 → 增量繁转简」使用，专门补那些因夹杂英文网址导致中文占比不足、被自动繁转简跳过的页。
+     */
+    private fun forceSimplifyOne(item: BrowseFile): Boolean {
+        val originalJson = getIndexJson(item.relPath)
+        if (originalJson.isBlank()) return false
+        val page = try {
+            IndexParser.parseJson(originalJson, item.name)
+        } catch (e: Throwable) {
+            InpaintLogger.error("增量繁转简", e)
+            return false
+        }
+        val simplified = IndexParser.parseJson(originalJson, item.name)
+        simplified.columns.forEach { col ->
+            if (col.text.isNotEmpty()) col.text = ChineseText.toSimplified(this, col.text)
+        }
+        val translatedJsonText = IndexParser.toJson(simplified)
+        val translatedText = translationGroups(page).joinToString("\n") { group ->
+            val parts = BubbleTextSplitter.orderedColumns(
+                page.columns.filter { it.bubbleId == group.bubbleId },
+                group.columns.firstOrNull()?.direction?.startsWith("vertical") ?: true
+            ).map { ChineseText.toSimplified(this, it.text) }
+            "${group.id}. ${parts.joinToString(" / ")}"
+        }
+        if (writeSiblingText(item, "${baseName(item.name)}_译文.txt", "text/plain", translatedText) == null) return false
+        val jsonDoc = writeSiblingText(item, "${baseName(item.name)}_译文.json", "application/json", translatedJsonText)
+            ?: return false
+        translatedIndexDocuments[item.relPath.substringBeforeLast('.')] = jsonDoc
+        translatedMissing.remove(item.relPath.substringBeforeLast('.'))
+        translatedIndexCache[item.relPath] = translatedJsonText
+        pageCache.clear()
+        InpaintLogger.add("增量繁转简", "${item.name} 已强制逐列转简并保存译文")
+        return true
+    }
+
+    /** 批量「增量繁转简」：跳过已有译文的图片，其余强制繁转简（纯本地、速度快）。 */
+    private fun simplifyBatch(indices: List<Int>) {
+        if (indices.isEmpty()) return
+        beginBatch()
+        val ok = AtomicInteger()
+        val skipped = AtomicInteger()
+        val failed = AtomicInteger()
+        val processed = AtomicInteger()
+        val start = System.currentTimeMillis()
+        InpaintLogger.add("增量繁转简", "开始: 共 ${indices.size} 张")
+        Thread {
+            acquireBatchWakeLock()
+            try {
+                indices.forEach { i ->
+                    if (batchCancelled.get()) return@forEach
+                    val item = items[i]
+                    if (hasTranslatedFiles(item)) {
+                        skipped.incrementAndGet()
+                        InpaintLogger.add("增量繁转简", "跳过已有译文: ${item.name}")
+                    } else {
+                        setRecognitionStatus("增量繁转简 ${batchPosLabel(i)}: ${item.name}")
+                        if (forceSimplifyOne(item)) ok.incrementAndGet() else failed.incrementAndGet()
+                    }
+                    val done = processed.incrementAndGet()
+                    setRecognitionStatus("增量繁转简 ${done}/${indices.size} 完成")
+                }
+            } catch (e: Throwable) {
+                InpaintLogger.error("增量繁转简", e)
+            } finally {
+                releaseBatchWakeLock()
+            }
+            if (ok.get() > 0) {
+                runOnUiThread {
+                    indexMode = IndexMode.TRANSLATED
+                    AppPrefs.setIndexMode(this, indexMode.value)
+                    updateIndexLanguageButton()
+                    showCurrent()
+                }
+            }
+            val totalCost = InpaintLogger.elapsed(System.currentTimeMillis() - start)
+            val cancelled = batchCancelled.get()
+            val summary = if (cancelled) "增量繁转简 已取消" else
+                "增量繁转简 完成: 转换=${ok.get()}, 跳过=${skipped.get()}, 失败=${failed.get()}"
+            InpaintLogger.add("增量繁转简", "$summary, 总耗时=$totalCost")
+            setRecognitionStatus("$summary · 用时 $totalCost", lock = true)
+            endBatch()
+        }.start()
     }
 
     private fun saveRecognition(item: BrowseFile, bitmap: Bitmap, result: RecognitionResult): Boolean {
@@ -3367,36 +3563,57 @@ class BrowseActivity : AppCompatActivity() {
             .show()
     }
 
+    /**
+     * 数据管理列表：全部走物理直查——遍历当前图片列表，按图片 relPath + 命名规则拼物理路径，
+     * 文件存在且非空就列出。不依赖任何内存 map（清单只存图片后，那些 map 已不再填充）。
+     */
     private fun dataManagerEntries(tab: DataManagerTab): List<DataManagerEntry> {
-        val t0 = System.currentTimeMillis()
-        val entries = when (tab) {
-            DataManagerTab.ORIGINAL -> synchronized(indexDocuments) {
-                indexDocuments.values.distinctBy { it.uri.toString() }.map {
-                    DataManagerEntry(it, "原文 ${it.name ?: ""}", null, folderOfRel(relPathOf(it)))
-                }
-            }
-            DataManagerTab.TRANSLATED -> synchronized(translatedIndexDocuments) {
-                translatedIndexDocuments.values.distinctBy { it.uri.toString() }.map {
-                    DataManagerEntry(it, "译文 ${it.name ?: ""}", null, folderOfRel(relPathOf(it)))
-                }
-            }
-            DataManagerTab.ORIGINAL_IMAGE -> backupEntries(
-                listOf(
-                    "_原图备份.bak", "_原图备份.jpg", "_原图备份.jpeg",
-                    "_原图备份.png", "_原图备份.webp", "_原图备份.bmp"
-                ),
-                "原图备份"
-            )
-            DataManagerTab.COLORIZE_IMAGE -> backupEntries(
-                listOf("_上色前备份.bak"),
-                "上色前备份"
-            )
-        }.sortedBy { it.label }
-        InpaintLogger.add(
-            "数据管理",
-            "列表 ${tab.label}: ${entries.size} 项, 耗时=${System.currentTimeMillis() - t0}ms"
+        val entries = mutableListOf<DataManagerEntry>()
+        val originalBackupNames = listOf(
+            "_原图备份.bak", "_原图备份.jpg", "_原图备份.jpeg",
+            "_原图备份.png", "_原图备份.webp", "_原图备份.bmp"
         )
-        return entries
+        for (item in items) {
+            val base = baseName(item.name)
+            val dir = item.relPath.substringBeforeLast('/', "")
+            when (tab) {
+                DataManagerTab.ORIGINAL -> {
+                    val name = "$base.json"
+                    physicalSiblingOf(item, name)?.takeIf { it.isFile && it.length() > 0 }?.let { f ->
+                        entries += DataManagerEntry(
+                            DocumentFile.fromFile(f), "原文 ${item.name}", null, dir, siblingRel(item, name)
+                        )
+                    }
+                }
+                DataManagerTab.TRANSLATED -> {
+                    val name = "${base}_译文.json"
+                    physicalSiblingOf(item, name)?.takeIf { it.isFile && it.length() > 0 }?.let { f ->
+                        entries += DataManagerEntry(
+                            DocumentFile.fromFile(f), "译文 ${item.name}", null, dir, siblingRel(item, name)
+                        )
+                    }
+                }
+                DataManagerTab.ORIGINAL_IMAGE -> {
+                    originalBackupNames.firstNotNullOfOrNull { suffix ->
+                        val name = "$base$suffix"
+                        physicalSiblingOf(item, name)?.takeIf { it.isFile && it.length() > 0 }?.let { name to it }
+                    }?.let { (name, f) ->
+                        entries += DataManagerEntry(
+                            DocumentFile.fromFile(f), "原图备份 ${item.name}", item, dir, siblingRel(item, name)
+                        )
+                    }
+                }
+                DataManagerTab.COLORIZE_IMAGE -> {
+                    val name = "${base}_上色前备份.bak"
+                    physicalSiblingOf(item, name)?.takeIf { it.isFile && it.length() > 0 }?.let { f ->
+                        entries += DataManagerEntry(
+                            DocumentFile.fromFile(f), "上色前备份 ${item.name}", item, dir, siblingRel(item, name)
+                        )
+                    }
+                }
+            }
+        }
+        return entries.sortedBy { it.label }
     }
 
     private fun removeDocumentsFrom(map: MutableMap<String, DocumentFile>, uris: Set<String>) {
@@ -3406,44 +3623,87 @@ class BrowseActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 删除当前图片及其所有关联文件（原文/译文/备份等），并从列表与清单中移除。
+     * 图片序号按列表顺序自然前移、连续，不依赖文件名数字。
+     */
+    private fun deleteCurrentImage(item: BrowseFile) {
+        val root = physicalRoot()
+        val base = baseName(item.name)
+        var deletedMsg = mutableListOf<String>()
+        try {
+            if (root != null) {
+                // 图片本身 + 所有关联文件，全部走物理直查（同一目录 + 命名规则）。
+                val names = mutableListOf(item.name)
+                names += listOf("$base.json", "$base.txt", "${base}_译文.json", "${base}_译文.txt")
+                names += listOf(
+                    "${base}_原图备份.bak", "${base}_原图备份.jpg", "${base}_原图备份.jpeg",
+                    "${base}_原图备份.png", "${base}_原图备份.webp", "${base}_原图备份.bmp",
+                    "${base}_上色前备份.bak"
+                )
+                names.forEach { name ->
+                    val f = physicalSiblingForRel(item.relPath, name) ?: return@forEach
+                    if (f.isFile && f.delete()) deletedMsg.add(name)
+                }
+            }
+            // 从唯一清单移除图片 relPath
+            synchronized(folderFileIndex) { folderFileIndex.remove(item.relPath) }
+            markFileListDirty()
+        } catch (e: Throwable) {
+            InpaintLogger.error("删图", e)
+        }
+        // 从内存列表移除该项（顺序不变 → 后续图片序号自动连续）
+        val idx = items.indexOfFirst { it.relPath == item.relPath }
+        if (idx >= 0) {
+            items = items.toMutableList().also { it.removeAt(idx) }
+            currentIndex = currentIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+        }
+        val baseMap = HashMap<String, BrowseFile>()
+        items.forEach { it2 ->
+            val baseRel = it2.relPath.substringBeforeLast('.')
+            baseMap[it2.relPath] = it2
+            baseMap[baseRel] = it2
+        }
+        itemsByBase = baseMap
+        indexCache.clear()
+        translatedIndexCache.clear()
+        translatedMissing.clear()
+        pageCache.clear()
+        showCurrent()
+        toast("已删除图片及关联文件：${deletedMsg.size} 个")
+    }
+
     private fun applyDataManagerDelete(entries: List<DataManagerEntry>, tab: DataManagerTab): Int {
-        val uris = entries.map { it.document.uri.toString() }.toSet()
+        val root = physicalRoot()
         var ok = 0
         entries.forEach { entry ->
             try {
-                if (entry.document.delete()) {
-                    forgetDocumentFile(entry.document)
-                    ok++
-                }
+                val file = root?.let { File(it, entry.relPath) }
+                if (file != null && file.isFile && file.delete()) ok++
             } catch (e: Throwable) {
                 InpaintLogger.error("数据管理", e)
             }
         }
-        if (tab == DataManagerTab.ORIGINAL) {
-            removeDocumentsFrom(indexDocuments, uris)
-            indexCache.clear()
-        } else {
-            removeDocumentsFrom(translatedIndexDocuments, uris)
-            translatedIndexCache.clear()
-            translatedMissing.clear()
-        }
+        indexCache.clear()
+        translatedIndexCache.clear()
+        translatedMissing.clear()
         pageCache.clear()
         runOnUiThread { showCurrent() }
         return ok
     }
 
     private fun applyDataManagerRestore(entries: List<DataManagerEntry>): Int {
+        val root = physicalRoot()
+        if (root == null) return 0
         var ok = 0
         entries.forEach { entry ->
             val target = entry.target ?: return@forEach
             try {
-                val input = contentResolver.openInputStream(entry.document.uri) ?: return@forEach
-                val output = contentResolver.openOutputStream(target.document.uri, "wt") ?: return@forEach
-                input.use { source ->
-                    output.use { out ->
-                        source.copyTo(out)
-                        ok++
-                    }
+                val backupFile = File(root, entry.relPath)
+                val imageFile = File(root, target.relPath)
+                if (backupFile.isFile) {
+                    backupFile.copyTo(imageFile, overwrite = true)
+                    ok++
                 }
             } catch (e: Throwable) {
                 InpaintLogger.error("数据管理", e)
@@ -4203,14 +4463,13 @@ class BrowseActivity : AppCompatActivity() {
 
     // ===== 大字气泡删除（原文/译文同步） =====
 
-    /** 估算某列有效字号：显式字号优先，否则按列框高度÷字数估算 */
-    private fun columnFontSize(c: ColumnItem): Float {
-        if (c.fontSize > 0) return c.fontSize.toFloat()
-        val vertical = c.direction.startsWith("vertical")
-        val span = if (vertical) c.bbox[3] - c.bbox[1] else c.bbox[2] - c.bbox[0]
-        val n = maxOf(1f, TextUnits.cellCount(c.text, vertical))
-        return maxOf(10f, span / n)
-    }
+    /**
+     * 某列显示字号：与浏览界面气泡框上标注的字号共用同一套算法（overlay.effectiveFontSize）。
+     * 内部已含「显式字号优先 / 竖排按 cross 封顶 / 横排按框宽×1.1」，
+     * 保证按界面看到的字号设阈值后，删大字判断用的是同一个数，
+     * 不再出现「看着字号不大却被当成大字删掉」。
+     */
+    private fun columnFontSize(c: ColumnItem): Float = overlay.effectiveFontSize(c)
 
     /** 气泡的最大字号（任一列超过即算） */
     private fun bubbleFontSize(page: PageIndex, bubbleId: Int): Float =
@@ -4222,96 +4481,153 @@ class BrowseActivity : AppCompatActivity() {
      * mode=0 删字号>阈值的气泡；mode=1 删全部气泡。
      * 返回 Pair(新JSON, 删除数)。
      */
-    private fun deleteBubblesInJson(
-        jsonText: String, fallbackName: String, mode: Int, threshold: Float
-    ): Pair<String, Int> {
-        val page = IndexParser.parseJson(jsonText, fallbackName)
-        val toDelete = if (mode == 1) {
+    /** 从 json 里选出要删的气泡 id：mode=1 全部，mode=0 界面字号>阈值的。 */
+    private fun selectBubbleIds(jsonText: String, fallbackName: String, mode: Int, threshold: Float): Set<Int> {
+        val page = try { IndexParser.parseJson(jsonText, fallbackName) } catch (_: Throwable) { return emptySet() }
+        return if (mode == 1) {
             page.bubbles.map { it.id }.toSet()
         } else {
             page.bubbles.filter { bubbleFontSize(page, it.id) > threshold }.map { it.id }.toSet()
         }
+    }
+
+    /** 按给定气泡 id 集合删除（原文/译文用同一组 id，保证位置一一对应）。 */
+    private fun deleteBubblesInJson(
+        jsonText: String, fallbackName: String, toDelete: Set<Int>
+    ): Pair<String, Int> {
         if (toDelete.isEmpty()) return jsonText to 0
+        val page = try { IndexParser.parseJson(jsonText, fallbackName) } catch (_: Throwable) { return jsonText to 0 }
         page.bubbles.removeAll { it.id in toDelete }
         page.columns.removeAll { it.bubbleId in toDelete }
         return IndexParser.toJson(page) to toDelete.size
     }
 
     /**
-     * 对一张图执行气泡删除，原文 base.json 与译文 base_译文.json 同步删同一个气泡。
-     * @return 删除的气泡数
+     * 对一张图执行气泡删除的通用实现：selector 负责从某份 json 选出要删的气泡 id，
+     * 然后原文/译文按同一组 id 同步删，保证位置一一对应。
+     *  1. 有原文：以原文选出的 id 为准，原文删这些 id，译文按相同 id 删；
+     *  2. 没有原文但有译文：在译文里用 selector 选出 id 并删；
+     *  3. 两者都没有：跳过。
      */
-    private fun deleteBubblesForImage(item: BrowseFile, mode: Int, threshold: Float): Int {
+    private fun deleteBubblesBySelectorForImage(
+        item: BrowseFile,
+        selector: (String, String) -> Set<Int>
+    ): Int {
         val base = baseName(item.name)
         val baseRel = item.relPath.substringBeforeLast('.')
-        var deleted = 0
-        // 全程只用内存索引里的文档按 uri 读写，绝不调用 findDocumentExact / resolveOutputDocument
-        // （它们会 listFiles() 全目录扫描，3000 张图逐张扫就是"删全部很慢"的根源）。
-        val origDoc = indexDocuments[baseRel]
-        val origJson = origDoc?.let { readText(it.uri) }
-        if (!origJson.isNullOrBlank()) {
-            val (newJson, n) = deleteBubblesInJson(origJson, item.name, mode, threshold)
-            if (n > 0) {
-                val written = writeJsonLight(origDoc, newJson)
-                if (written != null) {
-                    deleted = maxOf(deleted, n)
-                    indexDocuments[baseRel] = written
+        val origFile = physicalSiblingForRel(item.relPath, "$base.json")
+        val transFile = physicalSiblingForRel(item.relPath, "${base}_译文.json")
+        val origJson = readJsonSafe(origFile)
+        val transJson = readJsonSafe(transFile)
+
+        fun writeBack(file: java.io.File?, newJson: String, isTrans: Boolean): Boolean {
+            if (file == null) return false
+            return try {
+                file.writeText(newJson, Charsets.UTF_8)
+                val doc = DocumentFile.fromFile(file)
+                if (isTrans) {
+                    translatedIndexDocuments[baseRel] = doc
+                    translatedMissing.remove(baseRel)
+                    translatedIndexCache[item.relPath] = newJson
+                } else {
+                    indexDocuments[baseRel] = doc
                     indexCache[item.relPath] = newJson
                 }
+                true
+            } catch (e: Throwable) {
+                InpaintLogger.error("删气泡", e)
+                false
             }
         }
-        // 译文：只处理内存索引里确实存在的译文；没有就跳过，不做任何目录查询
-        val transDoc = translatedIndexDocuments[baseRel]
-        if (transDoc != null && !translatedMissing.contains(baseRel)) {
-            val transJson = readText(transDoc.uri)
-            if (!transJson.isNullOrBlank()) {
-                val (newJson, n) = deleteBubblesInJson(transJson, item.name, mode, threshold)
-                if (n > 0) {
-                    val written = writeJsonLight(transDoc, newJson)
-                    if (written != null) {
-                        deleted = maxOf(deleted, n)
-                        translatedIndexDocuments[baseRel] = written
-                        translatedIndexCache[item.relPath] = newJson
+
+        var deleted = 0
+        when {
+            origJson != null -> {
+                val ids = selector(origJson, item.name)
+                if (ids.isNotEmpty()) {
+                    val (newOrig, n) = deleteBubblesInJson(origJson, item.name, ids)
+                    if (writeBack(origFile, newOrig, false)) deleted = maxOf(deleted, n)
+                    if (transJson != null) {
+                        val (newTrans, _) = deleteBubblesInJson(transJson, item.name, ids)
+                        writeBack(transFile, newTrans, true)
                     }
                 }
             }
+            transJson != null -> {
+                val ids = selector(transJson, item.name)
+                if (ids.isNotEmpty()) {
+                    val (newTrans, n) = deleteBubblesInJson(transJson, item.name, ids)
+                    if (writeBack(transFile, newTrans, true)) deleted = maxOf(deleted, n)
+                }
+            }
+            else -> Unit
         }
-        if (deleted > 0) {
-            pageCache.clear()
-        }
+        if (deleted > 0) pageCache.clear()
         return deleted
     }
 
-    /** 删除单张图里指定 id 的气泡（原文+译文同步） */
+    /** 删大字：按界面字号选超标气泡。 */
+    private fun deleteBubblesForImage(item: BrowseFile, mode: Int, threshold: Float): Int =
+        deleteBubblesBySelectorForImage(item) { json, name -> selectBubbleIds(json, name, mode, threshold) }
+
+    /**
+     * 选出「整个气泡文字里一个中文都没有」的气泡 id（网址、日文假名等）。
+     * 中文口径：CJK 统一汉字基本区 U+4E00~U+9FFF（简体繁体常用字都在此区），
+     * 片假名 U+30A0~U+30FF、平假名 U+3040~U+309F 及拉丁字母都不算中文，异体字扩展区也不管。
+     * 只要气泡内有任意一个中文字符就保留；完全没有才纳入删除。
+     */
+    private fun selectNonChineseBubbleIds(jsonText: String, fallbackName: String): Set<Int> {
+        val page = try { IndexParser.parseJson(jsonText, fallbackName) } catch (_: Throwable) { return emptySet() }
+        // 先把每个气泡的文字列聚合成整段文字
+        val textByBubble = HashMap<Int, StringBuilder>()
+        page.columns.forEach { c ->
+            if (c.text.isNotEmpty()) {
+                textByBubble.getOrPut(c.bubbleId) { StringBuilder() }.append(c.text)
+            }
+        }
+        return page.bubbles.filter { b ->
+            val text = textByBubble[b.id]?.toString().orEmpty()
+            // 有文字、且一个中文汉字都没有 → 删；纯空白气泡跳过，避免误删空框。
+            text.isNotEmpty() && text.none { ch -> ch in '\u4E00'..'\u9FFF' }
+        }.map { it.id }.toSet()
+    }
+
+    /** 删非中文气泡：原文译文按同一组无中文气泡 id 同步删。 */
+    private fun deleteNonChineseBubblesForImage(item: BrowseFile): Int =
+        deleteBubblesBySelectorForImage(item) { json, name -> selectNonChineseBubbleIds(json, name) }
+
+    /** 删除单张图里指定 id 的气泡（原文+译文同步，物理直查直写） */
     private fun deleteBubbleByIdForImage(item: BrowseFile, bubbleId: Int): Int {
         val baseRel = item.relPath.substringBeforeLast('.')
         var deleted = 0
-        fun apply(doc: DocumentFile?, isTrans: Boolean): Int {
-            if (doc == null) return 0
-            val json = readText(doc.uri) ?: return 0
+        fun applyOne(fileName: String, isTrans: Boolean): Int {
+            val file = physicalSiblingForRel(item.relPath, fileName) ?: return 0
+            val json = readJsonSafe(file) ?: return 0
             val page = try { IndexParser.parseJson(json, item.name) } catch (_: Exception) { return 0 }
             if (page.bubbles.none { it.id == bubbleId }) return 0
             page.bubbles.removeAll { it.id == bubbleId }
             page.columns.removeAll { it.bubbleId == bubbleId }
             val newJson = IndexParser.toJson(page)
-            val written = writeJsonLight(doc, newJson) ?: return 0
-            if (isTrans) {
-                translatedIndexDocuments[baseRel] = written
-                translatedIndexCache[item.relPath] = newJson
-            } else {
-                indexDocuments[baseRel] = written
-                indexCache[item.relPath] = newJson
+            return try {
+                file.writeText(newJson, Charsets.UTF_8)
+                val doc = DocumentFile.fromFile(file)
+                if (isTrans) {
+                    translatedIndexDocuments[baseRel] = doc
+                    translatedMissing.remove(baseRel)
+                    translatedIndexCache[item.relPath] = newJson
+                } else {
+                    indexDocuments[baseRel] = doc
+                    indexCache[item.relPath] = newJson
+                }
+                1
+            } catch (e: Throwable) {
+                InpaintLogger.error("删气泡", e)
+                0
             }
-            return 1
         }
-        deleted = maxOf(deleted, apply(indexDocuments[baseRel], false))
-        val transDoc = translatedIndexDocuments[baseRel]
-        if (transDoc != null && !translatedMissing.contains(baseRel)) {
-            deleted = maxOf(deleted, apply(transDoc, true))
-        }
-        if (deleted > 0) {
-            pageCache.clear()
-        }
+        deleted = maxOf(deleted, applyOne("${baseName(item.name)}.json", false))
+        deleted = maxOf(deleted, applyOne("${baseName(item.name)}_译文.json", true))
+        if (deleted > 0) pageCache.clear()
         return deleted
     }
 

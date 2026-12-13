@@ -1211,8 +1211,10 @@ class OverlayView @JvmOverloads constructor(
                 val step = size * 1.18f + charGap
                 val halfStep = step * 0.5f
                 val spaceStep = max(4f, step * 0.35f)
+                val asciiSpace = asciiSpaceAdvance(size, textPaint.typeface)
                 val total = units.sumOf { u ->
                     (when {
+                        TextUnits.isAsciiSpace(u.text) -> asciiSpace.toDouble()
                         isSpaceUnit(u.text) -> spaceStep
                         isHalfCellPunct(u.text) -> halfStep
                         else -> step
@@ -1230,20 +1232,34 @@ class OverlayView @JvmOverloads constructor(
             bubbleW = cellW * n + gap * (n - 1)
             bubbleH = maxTotal + 10f
         } else {
-            // 横排清掉 chars 后走均分格 defaultCell = 气泡宽/字数。
-            // 要 scaleX=1，须 defaultCell >= 最大字宽 → 气泡宽 >= 字数 × 最大字宽。
+            // 横排撑框宽度 = 每行「逐字符真实推进宽度」之和的最大值。
+            // 不能再用 units.size × 最大字宽：并排合并行里的一串半角空格只有 0.225 格、不含字距，
+            // 按最大字宽算会把每个空格当成整字，导致撑框过宽。这里与渲染层共用同一套宽度口径。
             var maxRowW = 0f
             var cellH = 0f
             columns.forEach { c ->
                 val size = c.fontSize.toFloat()
+                val typeface = fontFor(c)
                 textPaint.textSize = size
-                textPaint.typeface = fontFor(c)
-                val units = TextUnits.split(c.text, false)
+                textPaint.typeface = typeface
+                val units = TextUnits.split(c.text, false, splitPercent = true)
                 if (units.isEmpty()) return@forEach
-                var maxGlyphW = 0f
-                units.forEach { u -> maxGlyphW = max(maxGlyphW, textPaint.measureText(u.text)) }
-                if (maxGlyphW <= 0f) maxGlyphW = size
-                maxRowW = max(maxRowW, units.size * maxGlyphW + abs(c.charSpacing.toFloat()) * units.size)
+                val step = size + abs(c.charSpacing.toFloat())
+                val spaceStep = max(4f, step * 0.35f)
+                val asciiSpace = asciiSpaceAdvance(size, typeface)
+                val rowW = units.sumOf { u ->
+                    val ch = u.text
+                    when {
+                        TextUnits.isAsciiSpace(ch) -> asciiSpace.toDouble()
+                        isSpaceUnit(ch) -> spaceStep.toDouble()
+                        // 横排中文标点按实测一格（黑体1.0），半格仅竖排兼容。
+                        isHalfCellPunct(ch) -> size.toDouble()
+                        ch.length == 1 && TextUnits.isLatin(ch[0]) ->
+                            (latinAdvance(ch[0], size, typeface) ?: step).toDouble()
+                        else -> step.toDouble()
+                    }
+                }.toFloat()
+                maxRowW = max(maxRowW, rowW)
                 cellH = max(cellH, size)
             }
             maxRowW = max(maxRowW + columnPadding(baseSize), 12f)
@@ -1484,6 +1500,55 @@ class OverlayView @JvmOverloads constructor(
         return max(10f, auto)
     }
 
+    /** 独立测量画笔：按字体实测拉丁字母 advance 宽度，不污染主 textPaint。 */
+    private val latinMeasurePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+
+    /**
+     * 单个字符的推进宽度：拉丁字母/数字按字体实测 advance（标准字宽），
+     * 中文/标点交由调用方按格处理。返回 null 表示非拉丁字符。
+     */
+    private fun latinAdvance(ch: Char, size: Float, typeface: android.graphics.Typeface?): Float? {
+        if (!TextUnits.isLatin(ch)) return null
+        latinMeasurePaint.textSize = size
+        latinMeasurePaint.typeface = typeface
+        return latinMeasurePaint.measureText(ch.toString())
+    }
+
+    /**
+     * 空格推进宽度：
+     * - 半角空格 U+0020：按字体实测 advance（≈0.225 格），不含字距；调字距时宽度不变、精准。
+     * - 全角空格/制表符：按一格处理，交由调用方用 renderStep/step（含字距）。
+     * 返回 null 表示不是半角空格（调用方按普通空格一格处理）。
+     */
+    private fun asciiSpaceAdvance(size: Float, typeface: android.graphics.Typeface?): Float {
+        latinMeasurePaint.textSize = size
+        latinMeasurePaint.typeface = typeface
+        return maxOf(1f, latinMeasurePaint.measureText(" "))
+    }
+
+    /**
+     * 兼容「同一气泡内左右并排的多个横排」（章节末尾的常见作者名单页）：
+     * 识别会把「左栏 原作/改编/画家/助手」和「右栏 空古米/庞达/sonmohn/戈登」
+     * 塞进同一个大横框，形成多个「y 中心几乎相同、x 明显分离」的横排列。
+     * 普通多行气泡的各列 y 是依次往下排的，绝不会出现两列挤在同一 y 上，
+     * 因此「同气泡内出现 y 中心相近的多个横排」可可靠判定为并排多栏。
+     */
+    private fun hasSideBySideRows(bubbleId: Int): Boolean {
+        val rows = columnsOf(bubbleId).filter { !it.direction.startsWith("vertical") }
+        if (rows.size < 2) return false
+        val centers = rows.map { c ->
+            val r = columnRect(c)
+            Pair((r[1] + r[3]) / 2f, maxOf(4f, r[3] - r[1])) // (y中心, 行高)
+        }
+        for (i in centers.indices) {
+            for (j in i + 1 until centers.size) {
+                val tol = minOf(centers[i].second, centers[j].second) / 3f
+                if (kotlin.math.abs(centers[i].first - centers[j].first) < tol) return true
+            }
+        }
+        return false
+    }
+
     /**
      * 横排“自动字号”在当前框下真正渲染出来的字号（含超宽时的 fitScale 缩小）。
      * 渲染统一字距分支用 size*fitScale 显示；撑框若固化未缩放的 cross*1.1，
@@ -1505,14 +1570,20 @@ class OverlayView @JvmOverloads constructor(
         rows.forEach { row ->
             val rs = effectiveFontSize(row)
             val step = rs + row.charSpacing.toFloat()
-            val half = step * 0.5f
             val space = max(4f, step * 0.35f)
-            val w = TextUnits.split(row.text).sumOf { u ->
-                (when {
-                    isSpaceUnit(u.text) -> space
-                    isHalfCellPunct(u.text) -> half
-                    else -> step
-                }).toDouble()
+            val rowTypeface = fontFor(row)
+            val asciiSpace = asciiSpaceAdvance(rs, rowTypeface)
+            val w = TextUnits.split(row.text, splitPercent = true).sumOf { u ->
+                val ch = u.text
+                when {
+                    TextUnits.isAsciiSpace(ch) -> asciiSpace.toDouble()
+                    isSpaceUnit(ch) -> space.toDouble()
+                    // 横排中文标点按实测一格（黑体1.0），半格仅竖排兼容。
+                    isHalfCellPunct(ch) -> rs.toDouble()
+                    ch.length == 1 && TextUnits.isLatin(ch[0]) ->
+                        (latinAdvance(ch[0], rs, rowTypeface) ?: step).toDouble()
+                    else -> step.toDouble()
+                }
             }.toFloat()
             maxNatural = maxOf(maxNatural, w)
         }
@@ -1608,10 +1679,17 @@ class OverlayView @JvmOverloads constructor(
             val step = size * 1.18f + charGap
             val halfStep = step * 0.5f
             val spaceStep = max(4f, step * 0.35f)
+            val asciiSpace = asciiSpaceAdvance(size, typeface)
             val advances = units.map {
+                val ch = it.text
                 when {
-                    isSpaceUnit(it.text) -> spaceStep
-                    isHalfCellPunct(it.text) -> halfStep
+                    // 半角空格：字体实测宽度、不含字距；竖排同样稳定精准。
+                    TextUnits.isAsciiSpace(ch) -> asciiSpace
+                    isSpaceUnit(ch) -> spaceStep
+                    isHalfCellPunct(ch) -> halfStep
+                    // 竖排中的拉丁字母/数字同样按字体实测字宽推进（旋转后沿 y 占字母宽度）。
+                    ch.length == 1 && TextUnits.isLatin(ch[0]) ->
+                        maxOf(2f, latinAdvance(ch[0], size, typeface) ?: step)
                     else -> step
                 }
             }
@@ -1656,7 +1734,7 @@ class OverlayView @JvmOverloads constructor(
             return
         }
 
-        val units = TextUnits.split(text)
+        val units = TextUnits.split(text, splitPercent = true)
         val useCharBoxes = c.chars.size >= (units.lastOrNull()?.let { it.start + it.length } ?: 0)
         val charSpacing = c.charSpacing.toFloat()
         val baseline = if (alignTop) y1 + size * 0.95f else y1 + (cross + size * 0.75f) / 2f
@@ -1691,24 +1769,37 @@ class OverlayView @JvmOverloads constructor(
         // 长行自然向右伸展到最长行的宽度；居中的话整行以共享区域中心向两边等距展开。
         // 关键约束：整行自然宽度不得超过气泡可用宽度——超了就整体缩小字号（字距同步缩，
         // 不压扁字），保证字流到气泡右边界为止，不再无限向右溢出。
-        val bubbleRows = page?.columns?.filter {
+        // 并排多栏兼容（章节末尾作者名单）：同一气泡内出现 y 中心相近的多个横排时，
+        // 每列按自己的 bbox 独立定位（自己的左右边界、自己的缩放、从自己左边向右延伸），
+        // 不再让左右两栏共享整气泡中心而叠在一起；单列的行也自然从自己左边排起。
+        // 普通气泡不受影响，仍共享左边界 / 统一居中。
+        val sideBySide = hasSideBySideRows(c.bubbleId)
+        val bubbleRows = if (sideBySide) listOf(c) else (page?.columns?.filter {
             it.bubbleId == c.bubbleId && !it.direction.startsWith("vertical")
-        } ?: listOf(c)
-        val sharedLeft = bubbleRows.minOf { columnRect(it)[0] }
-        val sharedRight = bubbleRows.maxOf { columnRect(it)[2] }
+        } ?: listOf(c))
+        val sharedLeft = if (sideBySide) x1 else bubbleRows.minOf { columnRect(it)[0] }
+        val sharedRight = if (sideBySide) x2 else bubbleRows.maxOf { columnRect(it)[2] }
         val availableWidth = maxOf(4f, sharedRight - sharedLeft - columnPadding(size) * 2f)
 
         // 气泡内所有行在「当前字号」下的自然宽度，取最大值作为缩放依据，保证同一气泡统一缩放。
+        // 拉丁字母/数字按字体实测 advance 宽度（标准字宽），中文仍按字号格推进。
         fun naturalWidth(row: ColumnItem, rowSize: Float, rowStep: Float): Float {
-            val rowUnits = TextUnits.split(row.text)
+            val rowUnits = TextUnits.split(row.text, splitPercent = true)
             val rowHalf = rowStep * 0.5f
             val rowSpace = max(4f, rowStep * 0.35f)
+            val rowTypeface = fontFor(row)
+            val asciiSpace = asciiSpaceAdvance(rowSize, rowTypeface)
             return rowUnits.sumOf { u ->
+                val ch = u.text
                 when {
-                    isSpaceUnit(u.text) -> rowSpace
-                    isHalfCellPunct(u.text) -> rowHalf
-                    else -> rowStep
-                }.toDouble()
+                    TextUnits.isAsciiSpace(ch) -> asciiSpace.toDouble()
+                    isSpaceUnit(ch) -> rowSpace.toDouble()
+                    // 横排中文标点按实测占一格（黑体 1.0），半格仅竖排兼容。
+                    isHalfCellPunct(ch) -> rowSize.toDouble()
+                    ch.length == 1 && TextUnits.isLatin(ch[0]) ->
+                        (latinAdvance(ch[0], rowSize, rowTypeface) ?: rowStep).toDouble()
+                    else -> rowStep.toDouble()
+                }
             }.toFloat()
         }
         var maxNatural = 0f
@@ -1723,12 +1814,19 @@ class OverlayView @JvmOverloads constructor(
         val renderSize = maxOf(8f, size * fitScale)
         val renderStep = maxOf(renderSize * 0.6f, (size + charSpacing) * fitScale)
         textPaint.textSize = renderSize
-        val halfStep = renderStep * 0.5f
         val spaceStep = max(4f, renderStep * 0.35f)
+        val asciiSpace = asciiSpaceAdvance(renderSize, typeface) * fitScale
         val advances = units.map { u ->
+            val ch = u.text
             when {
-                isSpaceUnit(u.text) -> spaceStep
-                isHalfCellPunct(u.text) -> halfStep
+                // 半角空格：字体实测宽度、不含字距；调字距时不变，段落间距精准稳定。
+                TextUnits.isAsciiSpace(ch) -> asciiSpace
+                isSpaceUnit(ch) -> spaceStep
+                // 横排中文标点按黑体实测占满一格（不加字距）；半格是竖排兼容，仅竖排用。
+                isHalfCellPunct(ch) -> renderSize
+                // 拉丁字母/数字：用字体实测的标准字宽（乘缩放），不再每个占一整个中文字格。
+                ch.length == 1 && TextUnits.isLatin(ch[0]) ->
+                    maxOf(2f, (latinAdvance(ch[0], renderSize, typeface) ?: renderStep) * fitScale)
                 else -> renderStep
             }
         }
@@ -1746,7 +1844,9 @@ class OverlayView @JvmOverloads constructor(
             }
             centerTotal = maxOf(0f, total - tr)
         }
-        var cursor = if (alignTop) sharedLeft
+        // 并排多栏：从本列自己的左边界起排，向右自然延伸（单列行也同样顶在左框）。
+        // 普通气泡维持原有居中逻辑。
+        var cursor = if (alignTop || sideBySide) sharedLeft
         else maxOf(sharedLeft, sharedLeft + (sharedRight - sharedLeft - centerTotal) / 2f)
         for ((i, unit) in units.withIndex()) {
             val glyph = unit.text

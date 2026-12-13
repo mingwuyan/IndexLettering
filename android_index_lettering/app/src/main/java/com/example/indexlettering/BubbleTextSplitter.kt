@@ -19,9 +19,23 @@ object BubbleTextSplitter {
 
     fun tokenize(text: String): List<String> {
         val raw = TextUnits.split(text, true, false).map { it.text }
+        // 先把连续的拉丁字母/数字合并成一个整体 token：英文按「词」而非「字母」分列，
+        // 避免 sonmohn 被当成 7 个独立字、在按 token 数估字号时被压小。
+        val mergedLatin = mutableListOf<String>()
+        var latinBuf = ""
+        raw.forEach { unit ->
+            if (unit.length == 1 && TextUnits.isLatin(unit[0])) {
+                latinBuf += unit
+            } else {
+                if (latinBuf.isNotEmpty()) { mergedLatin.add(latinBuf); latinBuf = "" }
+                mergedLatin.add(unit)
+            }
+        }
+        if (latinBuf.isNotEmpty()) mergedLatin.add(latinBuf)
+
         val tokens = mutableListOf<String>()
         var pending = ""
-        raw.forEach { unit ->
+        mergedLatin.forEach { unit ->
             if (unit.length == 1 && unit[0] in kinsokuEnd) {
                 pending += unit
                 return@forEach
@@ -119,8 +133,12 @@ object BubbleTextSplitter {
         for (k in minColumns..maxColumns) {
             val cuts = dpCuts(tokens, k) ?: continue
             val parts = partsFromCuts(tokens, cuts)
-            val maxTokensInColumn = (0 until cuts.size - 1).maxOf { cuts[it + 1] - cuts[it] }
-            val estimatedFont = minOf(span / maxTokensInColumn, cross / k) * 0.9f
+            // 按「折算格数」估字号，而不是 token 个数：一个英文单词只占约 0.5×字母数 格，
+            // 不能一个字母算一格，否则含英文的列被当成很多字，预估字号偏小、倾向多分列。
+            val maxCellsInColumn = parts.maxOf { p ->
+                TextUnits.cellCount(p, vertical).coerceAtLeast(0.5f)
+            }
+            val estimatedFont = minOf(span / maxCellsInColumn, cross / k) * 0.9f
             val score = estimatedFont + if (k == base) 2f else 0f
             if (best == null || score > best.score) {
                 best = Plan(k, parts, score)

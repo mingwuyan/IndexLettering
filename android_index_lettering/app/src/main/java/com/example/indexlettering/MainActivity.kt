@@ -50,6 +50,8 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_TRANSLATED_JSONS = "extra_translated_jsons"
         const val EXTRA_ORIGINAL_INDEX_URIS = "extra_original_index_uris"
         const val EXTRA_TRANSLATED_INDEX_URIS = "extra_translated_index_uris"
+        const val EXTRA_ORIGINAL_INDEX_PATHS = "extra_original_index_paths"
+        const val EXTRA_TRANSLATED_INDEX_PATHS = "extra_translated_index_paths"
         const val EXTRA_INDEX_MODE = "extra_index_mode"
         const val EXTRA_POSITION = "extra_position"
     }
@@ -100,12 +102,18 @@ class MainActivity : AppCompatActivity() {
     private var currentImageName = "image"
     private var imageUris: Array<String> = emptyArray()
     private var imageNames: Array<String> = emptyArray()
+    /** 每张图片相对文件夹根的路径（含子文件夹），用于显示文件夹小字与两级选图 */
+    private var imageRelPaths: Array<String> = emptyArray()
     private var originalJsons: Array<String> = emptyArray()
     private var translatedJsons: Array<String> = emptyArray()
     private var originalIndexUriList: Array<String> = emptyArray()
     private var translatedIndexUriList: Array<String> = emptyArray()
+    /** 每张图原文/译文 json 的物理绝对路径，保存索引时优先按此直写（子文件夹 file:// uri 无法覆盖） */
+    private var originalIndexPathList: Array<String> = emptyArray()
+    private var translatedIndexPathList: Array<String> = emptyArray()
     private var indexJsons: Array<String> = emptyArray()
     private var indexUriList: Array<String> = emptyArray()
+    private var indexPathList: Array<String> = emptyArray()
     private var indexMode = IndexMode.ORIGINAL
     private var currentPosition = 0
     private var jsonBaseline = ""
@@ -125,10 +133,12 @@ class MainActivity : AppCompatActivity() {
             IndexMode.ORIGINAL, IndexMode.NONE -> {
                 indexJsons = originalJsons
                 indexUriList = originalIndexUriList
+                indexPathList = originalIndexPathList
             }
             IndexMode.TRANSLATED -> {
                 indexJsons = translatedJsons
                 indexUriList = translatedIndexUriList
+                indexPathList = translatedIndexPathList
             }
         }
     }
@@ -139,7 +149,26 @@ class MainActivity : AppCompatActivity() {
             IndexMode.TRANSLATED -> "译文"
             IndexMode.NONE -> "无"
         }
-        btnImageName.text = currentImageName
+        updateImageNameLabel()
+    }
+
+    /** 文件名下方用小字显示所属子文件夹，样式与浏览界面一致。 */
+    private fun updateImageNameLabel() {
+        val rel = imageRelPaths.getOrNull(currentPosition) ?: ""
+        val dir = rel.substringBeforeLast('/', "")
+        if (dir.isEmpty()) {
+            btnImageName.text = currentImageName
+            return
+        }
+        val sb = android.text.SpannableStringBuilder(currentImageName)
+        val start = sb.length
+        sb.append("\n$dir")
+        val dp = resources.displayMetrics.density
+        sb.setSpan(android.text.style.AbsoluteSizeSpan((10 * dp).toInt()), start, sb.length,
+            android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(android.text.style.ForegroundColorSpan(0xFF888888.toInt()), start, sb.length,
+            android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        btnImageName.text = sb
     }
 
     /** SAF 导入字体：复制字体文件到私有目录，刷新弹窗与渲染 */
@@ -323,6 +352,7 @@ class MainActivity : AppCompatActivity() {
         else intent.getStringArrayExtra(EXTRA_IMAGE_URIS) ?: emptyArray()
         imageNames = if (hasSession) EditorSession.imageNames
         else intent.getStringArrayExtra(EXTRA_IMAGE_NAMES) ?: emptyArray()
+        imageRelPaths = if (hasSession) EditorSession.imageRelPaths else emptyArray()
         originalJsons = if (hasSession) EditorSession.originalJsons
         else intent.getStringArrayExtra(EXTRA_ORIGINAL_JSONS)
             ?: intent.getStringArrayExtra(EXTRA_INDEX_JSONS) ?: emptyArray()
@@ -333,6 +363,10 @@ class MainActivity : AppCompatActivity() {
             ?: intent.getStringArrayExtra(EXTRA_INDEX_URIS) ?: emptyArray()
         translatedIndexUriList = if (hasSession) EditorSession.translatedIndexUris
         else intent.getStringArrayExtra(EXTRA_TRANSLATED_INDEX_URIS) ?: emptyArray()
+        originalIndexPathList = if (hasSession) EditorSession.originalIndexPaths
+        else intent.getStringArrayExtra(EXTRA_ORIGINAL_INDEX_PATHS) ?: emptyArray()
+        translatedIndexPathList = if (hasSession) EditorSession.translatedIndexPaths
+        else intent.getStringArrayExtra(EXTRA_TRANSLATED_INDEX_PATHS) ?: emptyArray()
         val rawMode = if (hasSession) EditorSession.indexMode
         else intent.getIntExtra(EXTRA_INDEX_MODE, 0)
         indexMode = when (rawMode) {
@@ -1228,21 +1262,28 @@ class MainActivity : AppCompatActivity() {
         if (currentPage != null) {
             val text = IndexParser.toJson(currentPage)
             if (text != jsonBaseline) {
-                val target = indexUri
-                    ?: indexUriList.getOrNull(currentPosition)?.takeIf { it.isNotBlank() }
-                        ?.let { Uri.parse(it) }
-                if (target != null) {
-                    try {
-                        contentResolver.openOutputStream(target, "wt")?.use {
-                            it.write(text.toByteArray(Charsets.UTF_8))
-                        }
-                        markResult(indexJson = text)
-                    } catch (e: Exception) {
-                        ok = false
-                        if (!silent) status("索引保存失败：${e.message}")
-                    }
-                } else {
+                // ① 优先物理路径直写（含子文件夹，避免 file:// uri 覆盖失败）
+                val writtenByPath = writeIndexByPhysicalPath(text)
+                if (writtenByPath) {
                     markResult(indexJson = text)
+                } else {
+                    // ② 退回 uri（content:// 场景）
+                    val target = indexUri
+                        ?: indexUriList.getOrNull(currentPosition)?.takeIf { it.isNotBlank() }
+                            ?.let { Uri.parse(it) }
+                    if (target != null) {
+                        try {
+                            contentResolver.openOutputStream(target, "wt")?.use {
+                                it.write(text.toByteArray(Charsets.UTF_8))
+                            }
+                            markResult(indexJson = text)
+                        } catch (e: Exception) {
+                            ok = false
+                            if (!silent) status("索引保存失败：${e.message}")
+                        }
+                    } else {
+                        markResult(indexJson = text)
+                    }
                 }
                 if (currentPosition in indexJsons.indices) indexJsons[currentPosition] = text
                 jsonBaseline = text
@@ -1335,9 +1376,24 @@ class MainActivity : AppCompatActivity() {
             overlayView.setData(bitmap, null)
             return
         }
-        val json = indexJsons.getOrNull(currentPosition)?.takeIf { it.isNotBlank() }
+        var json = indexJsons.getOrNull(currentPosition)?.takeIf { it.isNotBlank() }
         indexUri = indexUriList.getOrNull(currentPosition)?.takeIf { it.isNotBlank() }
             ?.let { Uri.parse(it) }
+        // 进编辑界面时只带了已缓存的 json；切到没缓存的图时，按物理路径按需读一次并回填，
+        // 这样既不用进编辑前全量读磁盘，也能正常编辑每一张图。
+        if (json.isNullOrEmpty()) {
+            val path = indexPathList.getOrNull(currentPosition)?.takeIf { it.isNotBlank() }
+            if (path != null) {
+                try {
+                    val text = java.io.File(path).readText(Charsets.UTF_8)
+                    if (text.isNotBlank()) {
+                        json = text
+                        if (currentPosition in indexJsons.indices) indexJsons[currentPosition] = text
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
         if (!json.isNullOrEmpty()) {
             try {
                 val parsed = IndexParser.parseJson(json, currentImageName)
@@ -1379,22 +1435,54 @@ class MainActivity : AppCompatActivity() {
             status("当前图片不在文件夹列表中")
             return
         }
-        val names = imageNames.mapIndexed { index, name ->
-            "${index + 1}. $name${if (index == currentPosition) "  ← 当前" else ""}"
-        }.toTypedArray()
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("选择图片（${imageNames.size} 张）")
-            .setSingleChoiceItems(names, currentPosition) { d, which ->
+        // 与浏览界面一致的两级选图：先按子文件夹分组，多组时先列文件夹，选一个再列其中图片。
+        val groupMap = LinkedHashMap<String, MutableList<Int>>()
+        imageNames.indices.forEach { i ->
+            val rel = imageRelPaths.getOrNull(i) ?: imageNames[i]
+            val dir = rel.substringBeforeLast('/', "")
+            groupMap.getOrPut(dir) { mutableListOf() }.add(i)
+        }
+        if (groupMap.size <= 1) {
+            showImageListForGroup(groupMap.values.firstOrNull() ?: mutableListOf(), "选择图片（${imageNames.size} 张）")
+            return
+        }
+        val dirNames = groupMap.keys.map { if (it.isEmpty()) "（根目录）" else it }.toTypedArray()
+        val dirLists = groupMap.keys.map { groupMap[it]!! }
+        val currentRel = imageRelPaths.getOrNull(currentPosition) ?: ""
+        val currentDir = currentRel.substringBeforeLast('/', "")
+        val currentGroupPos = groupMap.keys.toList().indexOf(currentDir).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("选择文件夹（${groupMap.size} 个）")
+            .setSingleChoiceItems(dirNames, currentGroupPos) { d, which ->
                 d.dismiss()
-                if (which != currentPosition) {
+                val list = dirLists[which]
+                showImageListForGroup(list, "${dirNames[which]}（${list.size} 张）")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 显示某一分组内的图片列表；传入的是 imageNames 的下标列表。 */
+    private fun showImageListForGroup(indices: List<Int>, title: String) {
+        if (indices.isEmpty()) return
+        val names = indices.map { i ->
+            "${imageNames[i]}${if (i == currentPosition) "  ← 当前" else ""}"
+        }.toTypedArray()
+        val currentInGroup = indices.indexOf(currentPosition).coerceAtLeast(0)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setSingleChoiceItems(names, currentInGroup) { d, which ->
+                d.dismiss()
+                val target = indices[which]
+                if (target != currentPosition) {
                     persistCurrentChanges(silent = true)
-                    loadImageAt(which)
+                    loadImageAt(target)
                 }
             }
             .setNegativeButton("取消", null)
             .create()
         dialog.show()
-        dialog.listView?.smoothScrollToPosition(currentPosition)
+        dialog.listView?.smoothScrollToPosition(currentInGroup)
     }
 
     private fun switchImage(delta: Int) {
@@ -1440,6 +1528,21 @@ class MainActivity : AppCompatActivity() {
         status("正在编辑 ${currentImageName} (${position + 1}/${imageUris.size})")
     }
 
+    /**
+     * 按当前图片对应索引的物理绝对路径原地写回。
+     * 子文件夹的 json 走物理直查，其 uri 是 file://，contentResolver.openOutputStream("wt") 会失败，
+     * 所以统一优先用全部文件权限下的 File 直写；返回 true 表示写入成功。
+     */
+    private fun writeIndexByPhysicalPath(jsonText: String): Boolean {
+        val path = indexPathList.getOrNull(currentPosition)?.takeIf { it.isNotBlank() } ?: return false
+        return try {
+            java.io.File(path).writeText(jsonText, Charsets.UTF_8)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun saveChanges() {
         val currentPage = page
         if (currentPage == null) {
@@ -1448,6 +1551,15 @@ class MainActivity : AppCompatActivity() {
         }
         val jsonText = IndexParser.toJson(currentPage)
         val json = jsonText.toByteArray(Charsets.UTF_8)
+        // ① 优先物理路径直写（根目录/子文件夹通用，不依赖 uri 类型）
+        if (writeIndexByPhysicalPath(jsonText)) {
+            jsonBaseline = jsonText
+            if (currentPosition in indexJsons.indices) indexJsons[currentPosition] = jsonText
+            markResult(indexJson = jsonText)
+            status("修改已保存到原索引文件")
+            return
+        }
+        // ② 退回 uri（content:// 场景）
         val target = indexUri
         if (target != null) {
             try {
@@ -1461,6 +1573,7 @@ class MainActivity : AppCompatActivity() {
                 status("覆盖原索引失败，改为另存：${e.message}")
             }
         }
+        // ③ 都失败才另存
         jsonBaseline = jsonText
         if (currentPosition in indexJsons.indices) indexJsons[currentPosition] = jsonText
         markResult(indexJson = jsonText)
@@ -1708,10 +1821,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     @Deprecated("Deprecated in Java")
+    /**
+     * 返回浏览界面：无论有无修改，都把当前位置带上，保证浏览界面定位到同一张图。
+     * 之前只有保存修改时才 markResult 带 position，导致「切到第50张、无修改返回却停在第36张」。
+     */
+    private fun finishToBrowse() {
+        setResult(android.app.Activity.RESULT_OK, pendingResult.apply {
+            putExtra(EXTRA_POSITION, currentPosition)
+            putExtra(EXTRA_INDEX_MODE, when (indexMode) {
+                IndexMode.TRANSLATED -> 1
+                IndexMode.NONE -> 2
+                else -> 0
+            })
+        })
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     override fun onBackPressed() {
         if (!hasUnsavedChanges()) {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
+            finishToBrowse()
             return
         }
         AlertDialog.Builder(this)
@@ -1719,12 +1848,10 @@ class MainActivity : AppCompatActivity() {
             .setMessage("返回浏览界面前要保存这次的修改吗？")
             .setPositiveButton("保存并返回") { _, _ ->
                 persistCurrentChanges()
-                @Suppress("DEPRECATION")
-                super.onBackPressed()
+                finishToBrowse()
             }
             .setNegativeButton("不保存") { _, _ ->
-                @Suppress("DEPRECATION")
-                super.onBackPressed()
+                finishToBrowse()
             }
             .setNeutralButton("取消", null)
             .show()

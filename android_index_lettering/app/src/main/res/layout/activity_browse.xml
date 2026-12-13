@@ -19,6 +19,8 @@
         android:layout_height="wrap_content"
         android:layout_gravity="top"
         android:background="#FFFFFF"
+        android:clickable="true"
+        android:focusable="true"
         android:orientation="vertical"
         android:paddingStart="8dp"
         android:paddingTop="6dp"
@@ -327,6 +329,8 @@
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
         android:layout_marginBottom="12dp"
+        android:clickable="true"
+        android:focusable="true"
         android:orientation="vertical">
 
         <!-- 字管理操作栏：默认收起(gone)，点左侧按钮展开 -->
@@ -337,54 +341,65 @@
             android:background="#E3F2FD"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingStart="6dp"
-            android:paddingEnd="6dp"
-            android:paddingTop="4dp"
-            android:paddingBottom="4dp"
-            android:visibility="gone">
+        android:paddingStart="2dp"
+        android:paddingEnd="2dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone">
 
-            <Button
-                android:id="@+id/btnFontSizeThreshold"
-                android:layout_width="0dp"
-                android:layout_height="36dp"
-                android:layout_weight="1"
-                android:minWidth="0dp"
-                android:text="字号 60"
-                android:textAllCaps="false"
-                android:textSize="11sp" />
+        <Button
+            android:id="@+id/btnFontSizeThreshold"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="0.75"
+            android:minWidth="0dp"
+            android:text="字号 60"
+            android:textAllCaps="false"
+            android:textSize="11sp" />
 
-            <Button
-                android:id="@+id/btnDeleteBigCurrent"
-                android:layout_width="0dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:minWidth="0dp"
-                android:text="删大字(本页)"
-                android:textAllCaps="false"
-                android:textSize="11sp" />
+        <Button
+            android:id="@+id/btnDeleteBigCurrent"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="2dp"
+            android:layout_weight="1.45"
+            android:minWidth="0dp"
+            android:text="删大字(本页)"
+            android:textAllCaps="false"
+            android:textSize="11sp" />
 
-            <Button
-                android:id="@+id/btnDeleteBigAll"
-                android:layout_width="0dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:minWidth="0dp"
-                android:text="删大字(全部)"
-                android:textAllCaps="false"
-                android:textSize="11sp" />
+        <Button
+            android:id="@+id/btnDeleteBigAll"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="2dp"
+            android:layout_weight="1.45"
+            android:minWidth="0dp"
+            android:text="删大字(全部)"
+            android:textAllCaps="false"
+            android:textSize="11sp" />
 
-            <Button
-                android:id="@+id/btnDeleteWholePage"
-                android:layout_width="0dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="4dp"
-                android:layout_weight="1"
-                android:minWidth="0dp"
-                android:text="删整页"
-                android:textAllCaps="false"
-                android:textSize="11sp" />
+        <Button
+            android:id="@+id/btnDeleteWholePage"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="2dp"
+            android:layout_weight="0.9"
+            android:minWidth="0dp"
+            android:text="删整页"
+            android:textAllCaps="false"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnDeleteImage"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="2dp"
+            android:layout_weight="0.75"
+            android:minWidth="0dp"
+            android:text="删图"
+            android:textAllCaps="false"
+            android:textSize="11sp" />
         </LinearLayout>
 
         <LinearLayout
