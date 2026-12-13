@@ -1,0 +1,61 @@
+﻿api_base_url: ""
+api_key: ""
+detector_model: auto
+font_dialogue: font_file/CN/special/LXGWWenKai-Regular.ttf
+font_bold_dialogue: font_file/CN/SourceHanSansSC-Heavy-2.otf
+font_handwriting: font_file/CN/setofont.ttf
+font_seto: font_file/CN/setofont.ttf
+font_tegaki_851: font_file/CN/special/851tegaki_zatsu_normal_0883.ttf
+font_radiating: font_file/CN/special/SmileySans-Oblique.ttf
+font_thought: font_file/CN/SourceHanSerifCN-Regular-1.otf
+font_whisper: font_file/CN/special/KleeOne-Regular.ttf
+font_serious: font_file/CN/SourceHanSerifCN-Regular-1.otf
+font_narration: font_file/CN/special/LXGWWenKai-Regular.ttf
+font_sfx: font_file/CN/special/SmileySans-Oblique.ttf
+font_lxgw_marker: font_file/CN/special/LXGWMarkerGothic-Regular.ttf
+font_cute: font_file/CN/special/KleeOne-Regular.ttf
+font_next_preview: font_file/CN/special/KleeOne-Regular.ttf
+font_title: font_file/CN/SourceHanSansSC-Heavy-2.otf
+font_size: 16
+# 留空沿用漫画风格；在翻译页选择字体后自动保存，导入字体放在应用 user_fonts 目录。
+translation_font: ""
+# 竖排各列的默认对齐：top / center / bottom，在翻译偏好中选择。
+vertical_alignment: center
+# 译文颜色：留空沿用默认黑白效果，或填入 '#RRGGBB'。
+text_color: ''
+issue_url: ""
+lama_model: models/manga-lama/lama-manga-dynamic.onnx
+max_workers: null
+pdf_dpi: 200
+resume_enabled: true  # 默认按页续传；false 从头翻译，仍记录本次进度
+retain_translation_context: false  # 仅在任务开始时判断；false 先清空前文，true 跨任务保留且强制续传。每次成功翻译均保存缓存。
+multimodal: false
+multimodal_font_probe: false   # 实验：让 AI 参与字体族判别（默认关闭，见 docs/FONT_STYLE_STRATEGY.md §4.14）
+disable_thinking: true   # 关闭思考模式省 token（见 docs/FONT_STYLE_STRATEGY.md §4.15）
+# 输出页右下角的小号 @ComiTrans 字标；默认开启，可在设置第一页关闭
+watermark_enabled: true
+ocr_backend: auto
+# 被翻译语言：ja（日语）、ko（韩语）、en（英语）、custom（自定义 OCR）
+source_language: ja
+# 译文文字：zh-Hans（简体中文）、zh-Hant（繁體中文），翻译页切换后自动保存
+target_language: zh-Hans
+# 日语 auto 优先使用 CharSpot Small，旧模型包仍支持 Baberu / manga-ocr
+charspot_ocr_model: models/charspot-small
+korean_ocr_model: models/ppocr/korean_PP-OCRv5_rec_mobile.onnx
+english_ocr_model: models/ppocr/en_PP-OCRv5_rec_mobile.onnx
+custom_source_language: ""
+custom_source_language_name: ""
+custom_ocr_protocol: http
+custom_ocr_url: ""
+custom_ocr_api_key: ""
+custom_ocr_model: ""
+custom_ocr_timeout: 60
+ocr_model: models/manga-ocr-onnx
+baberu_ocr_model: models/baberu-ocr
+page_input_dir: page/test
+page_output_dir: page/output_page_output
+page_test_output_dir: page/test_output
+translation_model: gemini-2.5-flash
+use_gpu: true
+ui_language: zh-CN
+ui_language_selected: false

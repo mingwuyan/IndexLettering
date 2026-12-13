@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.ColorizeMin" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="colorPrimary">#6200EE</item>
+        <item name="colorAccent">#6200EE</item>
+        <item name="android:windowBackground">#FFFFFF</item>
+    </style>
+</resources>

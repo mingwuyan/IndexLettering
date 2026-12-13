@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item
+        android:id="@+id/action_pick_image"
+        android:title="导入图片" />
+    <item
+        android:id="@+id/action_pick_index"
+        android:title="导入索引" />
+    <item
+        android:id="@+id/action_global_font"
+        android:title="全局字体：黑体" />
+    <item
+        android:id="@+id/action_reset_view"
+        android:title="视图复位" />
+    <item
+        android:id="@+id/action_logs"
+        android:title="日志" />
+</menu>
