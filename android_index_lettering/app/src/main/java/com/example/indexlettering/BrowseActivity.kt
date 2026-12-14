@@ -125,7 +125,11 @@ class BrowseActivity : AppCompatActivity() {
     private var manualActionAfterBatch = 0
     private lateinit var fontToolBar: android.widget.LinearLayout
     private lateinit var btnToggleFontTool: Button
+    private lateinit var btnNavPrev: android.widget.ImageButton
+    private lateinit var btnNavNext: android.widget.ImageButton
     private var fontToolOpen = false
+    // 已测量过 bottomInset 时的屏宽，避免重复测量（宽度变化如旋转屏幕时再测）
+    private var bottomInsetMeasuredWidth = -1
     private var bigFontThreshold = 60f
     /** 批量任务取消标志：任一批量任务开始时重置并显示取消按钮 */
     private val batchCancelled = AtomicBoolean(false)
@@ -361,7 +365,10 @@ class BrowseActivity : AppCompatActivity() {
         updateColorizeTextModeButton()
         updateTranslateBatchButton()
         restoreRecognitionPanelState()
-        topControls.viewTreeObserver.addOnGlobalLayoutListener { syncTopInset() }
+        topControls.viewTreeObserver.addOnGlobalLayoutListener {
+            syncTopInset()
+            syncBottomInset()
+        }
         overlay.readOnly = true
         overlay.topInsetDp = 136f
 
@@ -2435,10 +2442,43 @@ class BrowseActivity : AppCompatActivity() {
             return
         }
         val density = resources.displayMetrics.density
-        val desired = heightPx / density + 6f
+        // 图片紧贴顶部控件底部，不再额外留 6dp 空隙（永久生效）
+        val desired = heightPx / density
         if (kotlin.math.abs(overlay.topInsetDp - desired) > 0.5f) {
             overlay.topInsetDp = desired
             overlay.invalidate()
+        }
+    }
+
+    /**
+     * 测量「字管理展开后」底部栏的实际总高度，作为图片显示区的固定下边界（bottomInsetDp）。
+     * 关键：这个上限一旦定下就不随底部栏展开/收起变化——收起时即使底下留白，图片也只画到
+     * 这个展开态位置为止，细长条漫不会向下延伸、不被底部按钮遮挡，兼容不同比例的图片和机型。
+     * 展开态高度 = statusBar（压缩态）+ fontToolBar（展开）+ 底部 12dp margin。
+     * 测量时临时切到展开态，测完立即恢复，用户无感知。
+     */
+    private fun syncBottomInset() {
+        val bottomBar = findViewById<android.view.View>(R.id.browseBottomBar) ?: return
+        val density = resources.displayMetrics.density
+        if (!::fontToolBar.isInitialized || bottomBar.width <= 0) return
+        // 目标值已定且宽度未变时不再重测，避免 onGlobalLayout 反复触发临时改可见性造成闪烁
+        if (bottomInsetMeasuredWidth == bottomBar.width) return
+        // 临时切到「字管理展开」状态：fontToolBar 显示 + statusBar 压缩
+        val wasOpen = fontToolOpen
+        fontToolBar.visibility = android.view.View.VISIBLE
+        applyStatusBarCompact(true)
+        bottomBar.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(bottomBar.width, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.UNSPECIFIED
+        )
+        val barH = bottomBar.measuredHeight
+        // 恢复原状态
+        fontToolBar.visibility = if (wasOpen) android.view.View.VISIBLE else android.view.View.GONE
+        applyStatusBarCompact(wasOpen)
+        if (barH > 0) {
+            overlay.bottomInsetDp = barH / density + 12f
+            overlay.invalidate()
+            bottomInsetMeasuredWidth = bottomBar.width
         }
     }
 
@@ -2825,6 +2865,11 @@ class BrowseActivity : AppCompatActivity() {
     private fun setupFontToolBar() {
         fontToolBar = findViewById(R.id.fontToolBar)
         btnToggleFontTool = findViewById(R.id.btnToggleFontTool)
+        btnNavPrev = findViewById(R.id.btnNavPrev)
+        btnNavNext = findViewById(R.id.btnNavNext)
+        // 字管理展开时，直接用状态栏两侧的箭头翻页，避免点到图片气泡上的删除叉号
+        btnNavPrev.setOnClickListener { previous() }
+        btnNavNext.setOnClickListener { next() }
         val btnThreshold = findViewById<Button>(R.id.btnFontSizeThreshold)
         val btnDelBigCur = findViewById<Button>(R.id.btnDeleteBigCurrent)
         val btnDelBigAll = findViewById<Button>(R.id.btnDeleteBigAll)
@@ -2839,6 +2884,11 @@ class BrowseActivity : AppCompatActivity() {
             fontToolOpen = !fontToolOpen
             fontToolBar.visibility = if (fontToolOpen) android.view.View.VISIBLE else android.view.View.GONE
             btnToggleFontTool.text = if (fontToolOpen) "字管理 ▾" else "字管理 ▴"
+            // 左右翻页图标只在字管理展开时出现：此时图片上有气泡删除叉号，
+            // 用箭头翻页避免误触；收起时点图片左右翻页更方便，故隐藏。
+            val navVis = if (fontToolOpen) android.view.View.VISIBLE else android.view.View.GONE
+            btnNavPrev.visibility = navVis
+            btnNavNext.visibility = navVis
             applyStatusBarCompact(fontToolOpen)
             overlay.showAllBubbleFrames = fontToolOpen
             overlay.invalidate()

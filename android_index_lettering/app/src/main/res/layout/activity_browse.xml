@@ -23,7 +23,7 @@
         android:focusable="true"
         android:orientation="vertical"
         android:paddingStart="8dp"
-        android:paddingTop="6dp"
+        android:paddingTop="0dp"
         android:paddingEnd="8dp"
         android:paddingBottom="6dp">
 
@@ -325,6 +325,7 @@
     </LinearLayout>
 
     <LinearLayout
+        android:id="@+id/browseBottomBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
@@ -437,6 +438,18 @@
                     android:textAllCaps="false"
                     android:textSize="14sp" />
 
+                <!-- 上一张：放在字管理按钮右边，展开时显示，不影响字管理按钮自身位置 -->
+                <ImageButton
+                    android:id="@+id/btnNavPrev"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="上一张"
+                    android:src="@drawable/ic_arrow_prev"
+                    android:visibility="gone" />
+
                 <TextView
                     android:id="@+id/browseStatus"
                     android:layout_width="0dp"
@@ -446,6 +459,17 @@
                     android:text="点「选文件夹」开始；点文件名快速选图，长按文字直接编辑"
                     android:textColor="#444444"
                     android:textSize="11sp" />
+
+                <ImageButton
+                    android:id="@+id/btnNavNext"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:minWidth="0dp"
+                    android:minHeight="0dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="下一张"
+                    android:src="@drawable/ic_arrow_next"
+                    android:visibility="gone" />
 
                 <Button
                     android:id="@+id/btnCancelBatch"

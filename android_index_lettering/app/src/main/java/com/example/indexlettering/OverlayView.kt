@@ -87,6 +87,9 @@ class OverlayView @JvmOverloads constructor(
     /** 开启后：选中气泡时滑动图片改为移动气泡（单击选气泡行为不变）。 */
     var swipeMoveBubble: Boolean = false
     var topInsetDp: Float = 44f
+    // 图片显示区下边界（dp）：由 BrowseActivity 按「字管理展开后底部栏的实际高度」设定，
+    // 作为固定硬上限——即使底部栏收起留白，图片也只在这个框内 contain 缩放，细长条漫不再向下延伸。
+    var bottomInsetDp: Float = 96f
 
     var selectedColumn: ColumnItem? = null
     var selectedBubble: BubbleItem? = null
@@ -1373,7 +1376,7 @@ class OverlayView @JvmOverloads constructor(
         if (width <= 0 || height <= 0) return
         val density = resources.displayMetrics.density
         val topInset = topInsetDp * density
-        val bottomInset = 96f * density
+        val bottomInset = bottomInsetDp * density
         val availableHeight = max(1f, height - topInset - bottomInset)
         baseScale = min(width.toFloat() / source.width, availableHeight / source.height)
         baseDx = (width - source.width * baseScale) / 2f
