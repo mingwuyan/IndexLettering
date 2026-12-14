@@ -2150,7 +2150,9 @@ class BrowseActivity : AppCompatActivity() {
         // name 可能含子目录（如 "第一章/01.jpg"），拆成子目录部分与纯文件名
         val subDir = name.substringBeforeLast('/', "")
         val fileName = name.substringAfterLast('/')
-        val subSafe = sanitizeFolderName(subDir.replace('/', '_'))
+        // 根目录图片 subDir 为空：必须保持空，不能套 sanitizeFolderName 的 ifBlank 兜底，
+        // 否则会被兜底成 "IndexLettering"，导致所有根目录图片被塞进导出目录下的多余子文件夹。
+        val subSafe = if (subDir.isEmpty()) "" else sanitizeFolderName(subDir.replace('/', '_'))
 
         // 方案 1：物理路径 —— 有全部文件权限时，解析选中目录真实路径，在其同级建目录写入。
         // 这是最可靠的方式，能确保导出目录与用户选中的文件夹真正同级。
