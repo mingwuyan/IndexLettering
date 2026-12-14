@@ -901,7 +901,7 @@ class OverlayView @JvmOverloads constructor(
                 textPaint.textSize = size
                 textPaint.typeface = fontFor(c)
                 var w = 0f
-                TextUnits.split(c.text, true).forEach { u ->
+                TextUnits.splitVertical(c.text).forEach { u ->
                     if (!isSpaceUnit(u.text)) w = max(w, textPaint.measureText(u.text))
                 }
                 if (w <= 0f) w = size
@@ -996,6 +996,51 @@ class OverlayView @JvmOverloads constructor(
     private fun currentFillRatio(): Float = AppPrefs.fillRatio(context)
 
     /**
+     * 气泡的所有列文字是否都不含中文（纯数字/字母/符号）。
+     * 竖排充满的宽度约束本意是防止多列时字号超过每列宽度；但纯拉丁/数字字形很窄，
+     * 列宽远小于字号，宽度约束会把字号错误压小（如单列「10.549」被压到 52）。
+     * 这类无中文气泡不应受列宽限制，字号只由高度决定。
+     */
+    private fun columnsHaveNoChinese(columns: List<ColumnItem>): Boolean =
+        columns.none { col -> col.text.any { ch -> ch in '\u4E00'..'\u9FFF' } }
+
+    /**
+     * 「充满」算字号用的竖排字数：必须按绘制 advance 的实际口径折算，
+     * 否则 cellCount 的旧比例（小数点=1格、单独拉丁=0.57格）与真实占格对不上，
+     * 导致充满时字号被算错（含数字/字母/小数点的列尤其明显）。
+     * 返回以「一个中文字格(step=字号*1.18)」为单位的格数，1 个中文 = 1.0。
+     */
+    private fun fillCellCountVertical(text: String, typeface: android.graphics.Typeface?): Float {
+        val ref = 100f
+        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        p.textSize = ref
+        p.typeface = typeface
+        val refStep = ref * 1.18f
+        val latinGap = ref * 0.28f
+        val dotAdv = maxOf(2f, p.measureText(".") + ref * 0.06f)
+        val spaceAdv = maxOf(4f, ref * 0.35f)
+        val asciiSp = maxOf(1f, p.measureText(" "))
+        val b = Rect()
+        var totalPx = 0f
+        for (u in TextUnits.splitVertical(text)) {
+            val ch = u.text
+            totalPx += when {
+                TextUnits.isAsciiSpace(ch) -> asciiSp
+                isSpaceUnit(ch) -> spaceAdv
+                isHalfCellPunct(ch) -> refStep * 0.5f
+                ch.length > 1 && ch.all(TextUnits::isLatin) -> refStep
+                ch == "." -> dotAdv
+                ch.length == 1 && TextUnits.isLatin(ch[0]) -> {
+                    p.getTextBounds(ch, 0, 1, b)
+                    b.height().toFloat() + latinGap
+                }
+                else -> refStep
+            }
+        }
+        return (totalPx / refStep).coerceAtLeast(0.1f)
+    }
+
+    /**
      * @param alignFromPref 是否用「横排居中勾选」覆盖气泡对齐：浏览界面充满=true；
      *   编辑界面充满=false（保留气泡自身 alignMode，由编辑界面的居中/顶部按钮控制）。
      */
@@ -1014,13 +1059,17 @@ class OverlayView @JvmOverloads constructor(
             columns.forEach { it.direction = direction }
             if (alignFromPref) applyHorizontalAlignFromPref(bubble, vertical)
             val r = bubble.bbox
-            val maxChars = columns.maxOf { TextUnits.cellCount(it.text, vertical) }.coerceAtLeast(1f)
+            val maxChars = columns.maxOf {
+                if (vertical) fillCellCountVertical(it.text, fontFor(it))
+                else TextUnits.cellCount(it.text, false)
+            }.coerceAtLeast(1f)
             val ratio = currentFillRatio()
+            val heightTerm = (r[3] - r[1]) * ratio / (maxChars * 1.18f)
+            val widthTerm = (r[2] - r[0]) / columns.size * 0.95f
             val raw = if (vertical) {
-                min(
-                    (r[3] - r[1]) * ratio / (maxChars * 1.18f),
-                    (r[2] - r[0]) / columns.size * 0.95f
-                )
+                // 竖排无中文（纯数字/字母/符号）时字形窄、列宽远小于字号，
+                // 宽度约束会把字号错误压小，故跳过宽度检测，只按高度充满。
+                if (columnsHaveNoChinese(columns)) heightTerm else min(heightTerm, widthTerm)
             } else {
                 // 横排：每行独立成行；行高里预留 25% 作行间空隙（字号≈行高/行数×0.8），
                 // 剩余由 horizontalGap 承担，不再叠加 padding 余量。
@@ -1129,13 +1178,17 @@ class OverlayView @JvmOverloads constructor(
         val unifiedDirection = if (vertical) "vertical_right_to_left" else "horizontal_left_to_right"
         columns.forEach { it.direction = unifiedDirection }
         val r = bubble.bbox
-        val maxChars = columns.maxOf { TextUnits.cellCount(it.text, vertical) }.coerceAtLeast(1f)
+        val maxChars = columns.maxOf {
+            if (vertical) fillCellCountVertical(it.text, fontFor(it))
+            else TextUnits.cellCount(it.text, false)
+        }.coerceAtLeast(1f)
         val ratio = currentFillRatio()
+        val heightTerm = (r[3] - r[1]) * ratio / (maxChars * 1.18f)
+        val widthTerm = (r[2] - r[0]) / columns.size * 0.95f
         val raw = if (vertical) {
-            min(
-                (r[3] - r[1]) * ratio / (maxChars * 1.18f),
-                (r[2] - r[0]) / columns.size * 0.95f
-            )
+            // 竖排无中文（纯数字/字母/符号）时字形窄、列宽远小于字号，
+            // 宽度约束会把字号错误压小，故跳过宽度检测，只按高度充满。
+            if (columnsHaveNoChinese(columns)) heightTerm else min(heightTerm, widthTerm)
         } else {
             // 横排：行高里预留 25% 作行间空隙（字号≈行高/行数×0.8），
             // 剩余由 horizontalGap 承担，不再叠加 columnPadding 余量。
@@ -1227,20 +1280,30 @@ class OverlayView @JvmOverloads constructor(
                 val size = c.fontSize.toFloat()
                 textPaint.textSize = size
                 textPaint.typeface = fontFor(c)
-                val units = TextUnits.split(c.text, true)
+                val units = TextUnits.splitVertical(c.text)
                 if (units.isEmpty()) return@forEach
                 val charGap = if (n <= 1) c.charSpacing + c.lineSpacing else c.charSpacing
                 val step = size * 1.18f + charGap
                 val halfStep = step * 0.5f
                 val spaceStep = max(4f, step * 0.35f)
                 val asciiSpace = asciiSpaceAdvance(size, textPaint.typeface)
+                val latinGap = size * 0.28f
+                val measureBounds = Rect()
                 val total = units.sumOf { u ->
+                    val ch = u.text
                     (when {
-                        TextUnits.isAsciiSpace(u.text) -> asciiSpace.toDouble()
-                        isSpaceUnit(u.text) -> spaceStep
-                        isHalfCellPunct(u.text) -> halfStep
-                        else -> step
-                    }).toDouble()
+                        TextUnits.isAsciiSpace(ch) -> asciiSpace.toDouble()
+                        isSpaceUnit(ch) -> spaceStep.toDouble()
+                        isHalfCellPunct(ch) -> halfStep.toDouble()
+                        // 小数点：实测宽 + 余量，与绘制层一致。
+                        ch == "." -> maxOf(2f, textPaint.measureText(".") + size * 0.06f).toDouble()
+                        // 单独拉丁：贴合墨迹高度 + 余量；合并组/汉字按一格。与绘制层一致。
+                        ch.length == 1 && TextUnits.isLatin(ch[0]) -> {
+                            textPaint.getTextBounds(ch, 0, 1, measureBounds)
+                            (measureBounds.height().toFloat() + latinGap).toDouble()
+                        }
+                        else -> step.toDouble()
+                    })
                 }.toFloat()
                 var maxGlyphW = 0f
                 units.forEach { u ->
@@ -1692,7 +1755,9 @@ class OverlayView @JvmOverloads constructor(
         val alignTop = alignModeOf(c.bubbleId) == 1
 
         if (vertical) {
-            val units = TextUnits.split(text, true)
+            // 用「英文空格边界」切词：连续拉丁串后跟英文空格则合并为一组(整体展开)，
+            // 否则逐字符单独占格。字号/列宽/绘制统一走这套口径。
+            val units = TextUnits.splitVertical(text)
             val charGap = if (columnsOf(c.bubbleId).size <= 1) {
                 c.charSpacing + c.lineSpacing
             } else {
@@ -1702,6 +1767,8 @@ class OverlayView @JvmOverloads constructor(
             val halfStep = step * 0.5f
             val spaceStep = max(4f, step * 0.35f)
             val asciiSpace = asciiSpaceAdvance(size, typeface)
+            val latinGap = size * 0.28f
+            val measureBounds = Rect()
             val advances = units.map {
                 val ch = it.text
                 when {
@@ -1709,9 +1776,19 @@ class OverlayView @JvmOverloads constructor(
                     TextUnits.isAsciiSpace(ch) -> asciiSpace
                     isSpaceUnit(ch) -> spaceStep
                     isHalfCellPunct(ch) -> halfStep
-                    // 竖排中的拉丁字母/数字同样按字体实测字宽推进（旋转后沿 y 占字母宽度）。
-                    ch.length == 1 && TextUnits.isLatin(ch[0]) ->
-                        maxOf(2f, latinAdvance(ch[0], size, typeface) ?: step)
+                    // 合并组（整串拉丁，后面曾跟英文空格）：按一格高度推进，
+                    // 横向宽度靠列宽撑开、整串原尺寸绘制不压缩，字间由字体 kerning 决定。
+                    ch.length > 1 && ch.all(TextUnits::isLatin) -> step
+                    // 小数点（数字串>4位被逐字符拆开时的独立 '.'）：字形极小，
+                    // 按实测宽 + 一点余量推进，不再占一整格留大缝；绘制时墨迹居中。
+                    ch == "." -> maxOf(2f, textPaint.measureText(".") + size * 0.06f)
+                    // 单独拉丁字符（后面没有英文空格）：推进量贴合自身墨迹高度 + 一点余量，
+                    // 矮字母(如 o/a)不再硬占一整格留下大片空白。绘制时把墨迹中心对准格心，
+                    // 因此即使字形是 baseline 对齐、升部偏上，也不会与相邻字重叠。
+                    ch.length == 1 && TextUnits.isLatin(ch[0]) -> {
+                        textPaint.getTextBounds(ch, 0, 1, measureBounds)
+                        measureBounds.height().toFloat() + latinGap
+                    }
                     else -> step
                 }
             }
@@ -1726,10 +1803,13 @@ class OverlayView @JvmOverloads constructor(
                     cursor += advances[i]
                     continue
                 }
-                val halfPunct = isHalfCellPunct(glyph)
-                val centerY = cursor + (if (halfPunct) halfStep else step) / 2f
+                val isLatinGroup = glyph.length > 1 && glyph.all(TextUnits::isLatin)
+                val isSingleLatin = glyph.length == 1 && TextUnits.isLatin(glyph[0])
+                val isDot = glyph == "."
+                val centerY = cursor + advances[i] / 2f
                 val glyphWidth = textPaint.measureText(glyph)
-                val scaleX = min(1f, availableWidth / max(1f, glyphWidth))
+                // 合并组整串原尺寸展开、不压缩；其余按列宽限制。
+                val scaleX = if (isLatinGroup) 1f else min(1f, availableWidth / max(1f, glyphWidth))
                 val glyphRotation = if (glyph.length == 1 && rotatePunct.contains(glyph)) 90f else 0f
                 val x: Float
                 val y: Float
@@ -1761,7 +1841,15 @@ class OverlayView @JvmOverloads constructor(
                     y = centerY - (bounds.top + bounds.bottom) / 2f
                 } else {
                     x = centerX - glyphWidth / 2f
-                    y = centerY + size * 0.35f
+                    if (isSingleLatin || isDot) {
+                        // 单独拉丁/小数点：墨迹中心对准格心。getTextBounds 给出相对 baseline 的墨迹框，
+                        // y 是 baseline，令 baseline + (top+bottom)/2 = centerY，
+                        // 即 y = centerY - (top+bottom)/2，字形垂直居中、贴合又不会压字。
+                        textPaint.getTextBounds(glyph, 0, glyph.length, bounds)
+                        y = centerY - (bounds.top + bounds.bottom) / 2f
+                    } else {
+                        y = centerY + size * 0.35f
+                    }
                 }
                 out.add(
                     GlyphDraw(

@@ -53,6 +53,73 @@ object TextUnits {
         return units
     }
 
+    /**
+     * 竖排绘制专用切分：用「英文半角空格」作为单词边界，决定连续拉丁串是否合并为一组。
+     * - 连续 [A-Za-z0-9]+ 后紧跟半角空格 U+0020：整串合并成一个 unit，并吞掉那个空格，
+     *   作为一组整体展开（宽度=整串实测宽，不压缩），字母间距交给字体自身处理，避免叠字。
+     * - 否则（后面没有英文空格，直接跟中文/标点/到句尾）：逐字符拆开，每个字符单独占格，
+     *   由绘制层按 max(实测宽, 字形高) 推进，保证彼此不重叠。
+     * - 其余字符（中文/标点/空格）沿用原 split 的单字逻辑。
+     * 只用于竖排；横排仍走 split(splitPercent=true) 的逐字符逻辑，完全不受影响。
+     */
+    fun splitVertical(text: String): List<TextUnit> {
+        // 数字（含小数点、可带 %）整块识别，保持原竖排 numberRegex 的合并语义：
+        // 「12.5%」「125%」「3.14」不能再被拆成小数点/百分号单字散开。
+        val numberRun = Regex("[0-9]+(?:\\.[0-9]+)?%?")
+        // 纯字母串：按英文空格边界决定合并成组还是逐字符。
+        val letterRun = Regex("[A-Za-z]+")
+        val out = mutableListOf<TextUnit>()
+        var i = 0
+        while (i < text.length) {
+            // ① 数字块优先（含小数点/%）
+            val nm = numberRun.find(text, i)
+            if (nm != null && nm.range.first == i) {
+                val raw = nm.value
+                val end = nm.range.last + 1
+                val digitCount = raw.count { it.isDigit() }
+                if (end < text.length && text[end] == ' ') {
+                    // 后跟英文空格：整块合并为一组并吞掉空格
+                    out.add(TextUnit(raw, i, raw.length))
+                    i = end + 1
+                } else if (digitCount <= 4) {
+                    // 无空格：保持原竖排逻辑，≤4 位数字（含小数点/%）合并成一整块
+                    out.add(TextUnit(raw, i, raw.length))
+                    i = end
+                } else {
+                    // >4 位：逐字符（与原 split 一致）
+                    for (k in raw.indices) out.add(TextUnit(raw[k].toString(), i + k, 1))
+                    i = end
+                }
+                continue
+            }
+            // ② 纯字母串
+            val lm = letterRun.find(text, i)
+            if (lm != null && lm.range.first == i) {
+                val raw = lm.value
+                val end = lm.range.last + 1
+                if (end < text.length && text[end] == ' ') {
+                    // 后面是英文空格：整串合并为一组并吞掉空格
+                    out.add(TextUnit(raw, i, raw.length))
+                    i = end + 1
+                } else {
+                    // 没空格：逐字符
+                    for (k in raw.indices) out.add(TextUnit(raw[k].toString(), i + k, 1))
+                    i = end
+                }
+                continue
+            }
+            // ③ 其余字符（中文/标点/空格）
+            if (text.startsWith("!!", i)) {
+                out.add(TextUnit("!!", i, 2))
+                i += 2
+            } else {
+                out.add(TextUnit(normalizeChar(text[i].toString(), true, true), i, 1))
+                i++
+            }
+        }
+        return out
+    }
+
     /** 半角标点：竖排时只占半格。 */
     private val halfCellPunct = setOf(
         "，", "。", "、",
@@ -83,8 +150,8 @@ object TextUnits {
     /** 占格字数（用字数折算字号用）：每个字符按自己的比例累加。
      *  竖排保持原兼容逻辑（中文标点半格）；横排每个字符按黑体实测比例，各有各的数值。 */
     fun cellCount(text: String, vertical: Boolean = false): Float {
-        // 横排把 % 拆成独立字符按实测比例计费；竖排保持原样。
-        val units = split(text, vertical, splitPercent = !vertical)
+        // 横排把 % 拆成独立字符按实测比例计费；竖排用空格边界切词（合并组/单独字统一口径）。
+        val units = if (vertical) splitVertical(text) else split(text, vertical, splitPercent = true)
         if (units.isEmpty()) return 0f
         return units.sumOf { u ->
             val s = u.text
