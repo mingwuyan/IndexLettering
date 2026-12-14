@@ -3179,6 +3179,61 @@ class BrowseActivity : AppCompatActivity() {
         return readText(doc.uri)
     }
 
+    /**
+     * 繁转简后处理：统一字号 + 间距兜底 + 按位置规范化列顺序。
+     * 识别阶段原文保持有大有小原样记录；转为简体时按气泡统一字号、把列距调齐，
+     * 并按画面位置（竖排右→左、横排上→下）重编各列 columnIndex 与排列顺序，
+     * 使译文数据本身就带正确阅读顺序——改字时无需再额外规范化。
+     * 口径与「翻译写回」一致，保证原文译文视觉对应。
+     * 只调编号与排列，不增删列、不重新分配字数、不改文字内容与 bbox。
+     * @param originalPage 原文 page，提供统一字号所需的原始列高/列数基准
+     * @param simplified 已逐字转简的 page（列结构、逐字文本与原文一致，仅顺序被规范化）
+     */
+    private fun finalizeSimplifiedLayout(originalPage: PageIndex, simplified: PageIndex) {
+        // 原文每个气泡的最高列高与列数，作为统一字号和列距过宽判定的基准
+        val originalTallest = HashMap<Int, Float>()
+        val originalColCount = HashMap<Int, Int>()
+        originalPage.bubbles.forEach { b ->
+            val cols = originalPage.columns.filter { it.bubbleId == b.id }
+            val h = cols.maxOfOrNull { it.bbox[3] - it.bbox[1] } ?: 0f
+            if (h > 0f) originalTallest[b.id] = h
+            originalColCount[b.id] = cols.size
+        }
+        // 统一字号（字数最多列为基准，列高÷字数），让同一气泡内所有列字号一致
+        unifyTranslatedBubbleFontSizes(simplified, originalTallest)
+        // 间距兜底：列中心等间距 → 列距下限 → 过宽收拢 → 窄列加宽（都不改分列结构）
+        evenOutColumnCenters(simplified)
+        clampTranslatedColumnGap(simplified, minGapRatio)
+        fixTranslatedWideGap(simplified, originalColCount)
+        fixNarrowColumns(simplified)
+        // 繁转简后直接按画面位置规范化列顺序：重编 columnIndex 并重排 columns，
+        // 使写回 JSON 的列顺序 / column_id / 阅读顺序三者一致，改字不再依赖临时兜底。
+        normalizeColumnOrderInPage(simplified)
+    }
+
+    /**
+     * 按画面位置规范化一个 page 内各气泡的列顺序（竖排 x 降序=右→左，横排 y 升序）。
+     * 与 OverlayView.normalizeColumnOrderByPosition 同口径，但作用于整个 PageIndex：
+     * 既重编 columnIndex，也重排 columns 列表本身——因为 IndexParser.toJson 是按列表
+     * 顺序写出、column_id 取 columnIndex，两者必须一致，写回再读回才不会错位。
+     * 只调编号与排列，不增删列、不重新分配字数、不改文字/bbox/字号。
+     */
+    private fun normalizeColumnOrderInPage(page: PageIndex) {
+        val reorder = mutableListOf<ColumnItem>()
+        page.bubbles.forEach { bubble ->
+            val cols = page.columns.filter { it.bubbleId == bubble.id }
+            if (cols.isEmpty()) return@forEach
+            val vertical = cols.first().direction.startsWith("vertical")
+            val ordered = BubbleTextSplitter.orderedColumns(cols, vertical)
+            ordered.forEachIndexed { i, c -> c.columnIndex = i }
+            reorder.addAll(ordered)
+        }
+        // 兜底：若存在不属于任何 bubble 的孤立列，原样接在后面避免丢失
+        page.columns.filter { col -> reorder.none { it === col } }.forEach { reorder.add(it) }
+        page.columns.clear()
+        page.columns.addAll(reorder)
+    }
+
     private fun maybeSaveAutoSimplified(item: BrowseFile, originalJson: String): Boolean {
         val page = IndexParser.parseJson(originalJson, item.name)
         val sourceText = page.columns.joinToString("\n") { it.text }
@@ -3192,6 +3247,8 @@ class BrowseActivity : AppCompatActivity() {
         simplifiedPage.columns.forEach { col ->
             if (col.text.isNotEmpty()) col.text = ChineseText.toSimplified(this, col.text)
         }
+        // 转简后统一字号 + 间距兜底（不重排），让译文列距齐整、字号一致
+        finalizeSimplifiedLayout(page, simplifiedPage)
         val translatedJsonText = IndexParser.toJson(simplifiedPage)
 
         // 译文 txt 也按原列顺序逐列输出，与原结构一致
@@ -3233,6 +3290,8 @@ class BrowseActivity : AppCompatActivity() {
         simplified.columns.forEach { col ->
             if (col.text.isNotEmpty()) col.text = ChineseText.toSimplified(this, col.text)
         }
+        // 转简后统一字号 + 间距兜底（不重排），与自动繁转简、翻译写回口径一致
+        finalizeSimplifiedLayout(page, simplified)
         val translatedJsonText = IndexParser.toJson(simplified)
         val translatedText = translationGroups(page).joinToString("\n") { group ->
             val parts = BubbleTextSplitter.orderedColumns(

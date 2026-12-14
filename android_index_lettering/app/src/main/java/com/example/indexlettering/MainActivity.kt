@@ -1215,6 +1215,9 @@ class MainActivity : AppCompatActivity() {
 
         if (mode == OverlayView.MODE_BUBBLE && selectedBubble != null) {
             val bubble = selectedBubble!!
+            // 先按实际位置规范化 columnIndex，保证「改字」读取顺序 = 竖排从右到左的显示顺序。
+            // 未做这步时，识别原文的 columnIndex 可能与位置不符，导致改字顺序错（充满后才对）。
+            overlayView.normalizeColumnOrderByPosition(bubble)
             val columns = overlayView.columnsOf(bubble.id)
             val direction = if (columns.firstOrNull()?.direction?.startsWith("vertical") == true)
                 "竖排" else "横排"

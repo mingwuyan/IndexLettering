@@ -186,6 +186,11 @@ class OverlayView @JvmOverloads constructor(
         "《", "》", "「", "」", "『", "』", "〔", "〕"
     )
 
+    // 上下不对称的引号：墨迹在字身格里「上多下少 / 下多上少」，是字符刻意设计的偏向。
+    // 这几个不能用墨迹中心当旋转轴（会把偏向抹平），要用「墨迹所在那半格」的几何中心当轴。
+    // 其余括号墨迹上下对称，仍用墨迹中心（下面的常规分支）。
+    private val asymmetricQuotePunct = setOf("「", "」", "『", "』")
+
     private val halfCellPunct = upperRightHalfPunct + bracketHalfPunct
 
     private fun isHalfCellPunct(text: String): Boolean = text.length == 1 && text in halfCellPunct
@@ -734,6 +739,20 @@ class OverlayView @JvmOverloads constructor(
 
     fun columnsOf(bubbleId: Int): List<ColumnItem> =
         page?.columns?.filter { it.bubbleId == bubbleId }?.sortedBy { it.columnIndex } ?: emptyList()
+
+    /**
+     * 按实际位置规范化气泡内各列的 columnIndex（竖排 x 降序=从右到左，横排 y 升序）。
+     * 识别出的原文 columnIndex 可能与位置顺序不符：渲染按 bbox 画所以显示正确，
+     * 但「改字」按 columnIndex 读取就会顺序错。这里只修正编号，不改文字/框/字号，
+     * 使改字读取、写回、充满都用同一套正确顺序。
+     */
+    fun normalizeColumnOrderByPosition(bubble: BubbleItem) {
+        val cols = columnsOf(bubble.id)
+        if (cols.size < 2) return
+        val vertical = cols.first().direction.startsWith("vertical")
+        val ordered = BubbleTextSplitter.orderedColumns(cols, vertical)
+        ordered.forEachIndexed { i, c -> c.columnIndex = i }
+    }
 
     fun applyToBubble(bubble: BubbleItem, block: (ColumnItem) -> Unit) {
         columnsOf(bubble.id).forEach(block)
@@ -1718,6 +1737,25 @@ class OverlayView @JvmOverloads constructor(
                     val targetTop = cursor + margin
                     x = targetRight - bounds.right.toFloat()
                     y = targetTop - bounds.top.toFloat()
+                } else if (glyph in asymmetricQuotePunct && glyphRotation == 90f) {
+                    // 「」『』：墨迹在字身格里刻意做成上下不对称（上多下少 / 下多上少），
+                    // 这个偏向是字符本身的设计，不能用墨迹中心当轴把它抹平。
+                    // 做法：把字身格左右一刀切成两半，取墨迹所在的那半格（「『 在右半、」』 在左半），
+                    // 以「这半个格的几何中心」为基准，让它落在格子中心 (centerX, centerY)。
+                    // 轴心仍是 (centerX, centerY)，转 90° 后墨迹的偏向原样保留，但不再压到相邻字。
+                    // 横向：右半格中心 = 0.75 字号，左半格中心 = 0.25 字号；
+                    // 纵向：字身格中心相对 baseline 的偏移 (ascent+descent)/2（通常为负）。
+                    val fm = textPaint.fontMetrics
+                    val emCenterY = (fm.ascent + fm.descent) / 2f
+                    val halfCenterX = if (glyph == "「" || glyph == "『") size * 0.75f else size * 0.25f
+                    x = centerX - halfCenterX
+                    y = centerY - emCenterY
+                } else if (glyphRotation == 90f) {
+                    // 其余旋转标点（（）《》【】［］｛｝〔〕—…～ 等）：墨迹上下对称，
+                    // 以真实墨迹中心为轴并让它落在格子中心，四周留白均匀。只改定位，不改文字/框/字数。
+                    textPaint.getTextBounds(glyph, 0, glyph.length, bounds)
+                    x = centerX - (bounds.left + bounds.right) / 2f
+                    y = centerY - (bounds.top + bounds.bottom) / 2f
                 } else {
                     x = centerX - glyphWidth / 2f
                     y = centerY + size * 0.35f
