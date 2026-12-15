@@ -1041,6 +1041,9 @@ class OverlayView @JvmOverloads constructor(
 
     private fun currentFillRatio(): Float = AppPrefs.fillRatio(context)
 
+    /** 充满膨胀锚点：开=从气泡中心向两侧膨胀；关=保持旧的固定左/上边单向膨胀。 */
+    private fun currentFillCenterExpand(): Boolean = AppPrefs.fillCenterExpand(context)
+
     /**
      * 气泡的所有列文字是否都不含中文（纯数字/字母/符号）。
      * 竖排充满的宽度约束本意是防止多列时字号超过每列宽度；但纯拉丁/数字字形很窄，
@@ -1127,10 +1130,26 @@ class OverlayView @JvmOverloads constructor(
             val size = max(12f, raw).toInt()
             if (vertical) {
                 val needed = size * 1.18f * maxChars
-                if (needed > r[3] - r[1]) bubble.bbox = floatArrayOf(r[0], r[1], r[2], r[1] + needed)
+                if (needed > r[3] - r[1]) {
+                    bubble.bbox = if (currentFillCenterExpand()) {
+                        // 从气泡竖向中心向上、下各扩一半，中心不动
+                        val cy = (r[1] + r[3]) / 2f
+                        floatArrayOf(r[0], cy - needed / 2f, r[2], cy + needed / 2f)
+                    } else {
+                        floatArrayOf(r[0], r[1], r[2], r[1] + needed)
+                    }
+                }
             } else {
                 val needed = maxChars * size * 1.05f
-                if (needed > r[2] - r[0]) bubble.bbox = floatArrayOf(r[0], r[1], r[0] + needed, r[3])
+                if (needed > r[2] - r[0]) {
+                    bubble.bbox = if (currentFillCenterExpand()) {
+                        // 从气泡横向中心向左、右各扩一半，中心不动
+                        val cx = (r[0] + r[2]) / 2f
+                        floatArrayOf(cx - needed / 2f, r[1], cx + needed / 2f, r[3])
+                    } else {
+                        floatArrayOf(r[0], r[1], r[0] + needed, r[3])
+                    }
+                }
             }
             val gap = if (vertical) round(columnPadding(size.toFloat())).toInt() else horizontalGap(size.toFloat())
             columns.forEach {
@@ -1248,12 +1267,24 @@ class OverlayView @JvmOverloads constructor(
         if (vertical) {
             val needed = size * 1.18f * maxChars
             if (needed > r[3] - r[1]) {
-                bubble.bbox = floatArrayOf(r[0], r[1], r[2], r[1] + needed)
+                bubble.bbox = if (currentFillCenterExpand()) {
+                    // 竖向中心锚定，向上、下各扩一半
+                    val cy = (r[1] + r[3]) / 2f
+                    floatArrayOf(r[0], cy - needed / 2f, r[2], cy + needed / 2f)
+                } else {
+                    floatArrayOf(r[0], r[1], r[2], r[1] + needed)
+                }
             }
         } else {
             val needed = maxChars * size * 1.05f
             if (needed > r[2] - r[0]) {
-                bubble.bbox = floatArrayOf(r[0], r[1], r[0] + needed, r[3])
+                bubble.bbox = if (currentFillCenterExpand()) {
+                    // 横向中心锚定，向左、右各扩一半
+                    val cx = (r[0] + r[2]) / 2f
+                    floatArrayOf(cx - needed / 2f, r[1], cx + needed / 2f, r[3])
+                } else {
+                    floatArrayOf(r[0], r[1], r[0] + needed, r[3])
+                }
             }
         }
         val gap = if (vertical) round(columnPadding(size.toFloat())).toInt() else horizontalGap(size.toFloat())

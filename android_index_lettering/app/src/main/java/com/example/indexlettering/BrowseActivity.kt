@@ -332,9 +332,10 @@ class BrowseActivity : AppCompatActivity() {
         imageNameText = findViewById(R.id.imageName)
         statusText = findViewById(R.id.browseStatus)
         batchStatusText = findViewById(R.id.browseBatchStatus)
-        // 底部日志框可点：直接打开日志弹窗，快速查看完整日志。
-        statusText.isClickable = true
-        statusText.setOnClickListener { showLogDialog() }
+        // 底部日志框的点击改由上方状态栏行容器统一接管：翻页箭头的触摸热区需要
+        // 向中间延伸，若让这个 TextView 自己消费触摸，扩展区域就会被日志框抢走。
+        // 下排批量日志仍保留自己的点击。
+        statusText.isClickable = false
         batchStatusText.isClickable = true
         batchStatusText.setOnClickListener { showLogDialog() }
         btnCancelBatch = findViewById(R.id.btnCancelBatch)
@@ -2873,6 +2874,46 @@ class BrowseActivity : AppCompatActivity() {
         // 字管理展开时，直接用状态栏两侧的箭头翻页，避免点到图片气泡上的删除叉号
         btnNavPrev.setOnClickListener { previous() }
         btnNavNext.setOnClickListener { next() }
+        // 视觉不变（按钮仍是 40dp、位置不变），只把触摸热区向中间的日志区延伸，
+        // 解决展开字管理后想翻页却点到日志的问题。日志点击也由这一行容器一并接管：
+        // 若仍由 statusText 自己消费触摸，它会抢走箭头扩展区的点击事件。
+        val navRow = btnNavPrev.parent as android.view.View
+        val extraTouchPx = (32 * resources.displayMetrics.density).toInt()
+        var touchDownX = 0f
+        navRow.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    touchDownX = event.x
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val x = touchDownX
+                    val prevVisible = btnNavPrev.visibility == android.view.View.VISIBLE
+                    val nextVisible = btnNavNext.visibility == android.view.View.VISIBLE
+                    val prevRect = android.graphics.Rect()
+                    val nextRect = android.graphics.Rect()
+                    if (prevVisible) btnNavPrev.getHitRect(prevRect)
+                    if (nextVisible) btnNavNext.getHitRect(nextRect)
+                    when {
+                        // 上一张：左边紧挨字管理按钮，不向左扩，只向右（向中心）延伸
+                        prevVisible && x >= prevRect.left && x <= prevRect.right + extraTouchPx -> {
+                            btnNavPrev.performClick()
+                            true
+                        }
+                        // 下一张：右边紧挨取消按钮，不向右扩，只向左（向中心）延伸
+                        nextVisible && x >= nextRect.left - extraTouchPx && x <= nextRect.right -> {
+                            btnNavNext.performClick()
+                            true
+                        }
+                        else -> {
+                            showLogDialog()
+                            true
+                        }
+                    }
+                }
+                else -> true
+            }
+        }
         val btnThreshold = findViewById<Button>(R.id.btnFontSizeThreshold)
         val btnDelBigCur = findViewById<Button>(R.id.btnDeleteBigCurrent)
         val btnDelBigAll = findViewById<Button>(R.id.btnDeleteBigAll)
@@ -4821,7 +4862,18 @@ class BrowseActivity : AppCompatActivity() {
             InpaintLogger.add("擦除", "原图备份失败，已停止擦除: ${item.name}")
             return false
         }
-        val bitmap = decodeImage(item.document.uri) ?: return false
+        // 擦除源图：有原图备份就一律用备份（干净原图），没有才用当前图。
+        // 这样重擦（换档位/效果不满意）时始终从干净的原文图重擦，而不是在已擦过的图上二次擦导致找不到文字。
+        // ensureOriginalBackup 已保证首次擦除前先把干净图备份下来。
+        val backupFile = findOriginalBackup(item)
+        val bitmap = if (backupFile != null) {
+            decodeImage(backupFile.uri) ?: decodeImage(item.document.uri)
+        } else {
+            decodeImage(item.document.uri)
+        } ?: return false
+        if (backupFile != null) {
+            InpaintLogger.add("擦除", "使用原图备份作为擦除源: ${item.name}")
+        }
         val result = loadRecognizedResult(item) ?: run {
             // 区分两种情况：
             // ① json 存在且是合法识别结果（哪怕 bubbles 为空）= 识别过但没文字，直接跳过擦除，
@@ -5602,10 +5654,22 @@ class BrowseActivity : AppCompatActivity() {
             textSize = 16f
             setPadding(48, 24, 48, 24)
         }
+        // 充满膨胀锚点：勾选时从气泡中心向两侧膨胀（横排左右、竖排上下），默认勾选。
+        val centerExpand = CheckBox(this).apply {
+            isChecked = AppPrefs.fillCenterExpand(context)
+            text = "充满时从中心向两侧膨胀（横排左右、竖排上下）"
+            textSize = 14f
+            setPadding(48, 8, 48, 24)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(input)
+            addView(centerExpand)
+        }
         AlertDialog.Builder(this)
             .setTitle("充满倍率")
             .setMessage("1.1 表示文字高度最多约为气泡的 1.1 倍。范围 0.5 – 2.0。")
-            .setView(input)
+            .setView(container)
             .setPositiveButton("保存") { _, _ ->
                 val parsed = input.text.toString().toFloatOrNull()
                 if (parsed == null) {
@@ -5615,10 +5679,11 @@ class BrowseActivity : AppCompatActivity() {
                 val next = parsed.coerceIn(0.5f, 2.0f)
                 fillRatio = next
                 AppPrefs.setFillRatio(this, next)
+                AppPrefs.setFillCenterExpand(this, centerExpand.isChecked)
                 updateAutoFillButton()
                 pageCache.clear()
                 if (items.isNotEmpty()) showCurrent()
-                toast("充满倍率: ${"%.2f".format(next)}")
+                toast("充满倍率: ${"%.2f".format(next)}，${if (centerExpand.isChecked) "中心膨胀" else "单向膨胀"}")
             }
             .setNegativeButton("取消", null)
             .show()

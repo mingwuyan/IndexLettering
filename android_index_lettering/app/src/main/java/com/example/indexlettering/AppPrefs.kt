@@ -6,6 +6,7 @@ object AppPrefs {
     private const val PREF_NAME = "index_lettering_prefs"
     private const val KEY_AUTO_FILL = "auto_fill"
     private const val KEY_FILL_RATIO = "fill_ratio"
+    private const val KEY_FILL_CENTER_EXPAND = "fill_center_expand"
     private const val KEY_FONT_INDEX = "font_index"
     private const val KEY_GLOBAL_BOLD = "global_bold"
     private const val KEY_GLOBAL_ITALIC = "global_italic"
@@ -205,6 +206,18 @@ object AppPrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putFloat(KEY_FILL_RATIO, ratio.coerceIn(0.5f, 2.0f))
+            .apply()
+    }
+
+    /** 充满时是否从气泡中心向两侧膨胀（横排左右、竖排上下），默认开。 */
+    fun fillCenterExpand(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FILL_CENTER_EXPAND, true)
+
+    fun setFillCenterExpand(context: Context, value: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_FILL_CENTER_EXPAND, value)
             .apply()
     }
 
