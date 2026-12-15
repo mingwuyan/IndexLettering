@@ -60,8 +60,8 @@ class MangaRecognitionEngine(private val context: Context) : AutoCloseable {
     // 三个 ONNX 会话按实例懒加载一次并复用，避免每张图、每个气泡重复加载 ~41MB 模型。
     private var bubbleSession: OrtSession? = null
     private var detSession: OrtSession? = null
-    private var recSession: OrtSession? = null
-    private var keysCache: List<String>? = null
+    private val recSessions = HashMap<String, OrtSession>()   // 按模型路径缓存（普通 / 韩语两套）
+    private val keysCaches = HashMap<String, List<String>>()   // 按字典文件缓存
 
     private val root: File
         get() = File(context.noBackupFilesDir, "manga-recognition").apply { mkdirs() }
@@ -86,21 +86,24 @@ class MangaRecognitionEngine(private val context: Context) : AutoCloseable {
 
     @Synchronized
     private fun recSessionOf(model: File): OrtSession {
-        recSession?.let { return it }
+        recSessions[model.absolutePath]?.let { return it }
         val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
-        return env.createSession(model.absolutePath, options).also { recSession = it }
+        return env.createSession(model.absolutePath, options).also { recSessions[model.absolutePath] = it }
     }
 
     override fun close() {
         bubbleSession?.close(); bubbleSession = null
         detSession?.close(); detSession = null
-        recSession?.close(); recSession = null
-        keysCache = null
+        recSessions.values.forEach { it.close() }; recSessions.clear()
+        keysCaches.clear()
     }
 
     fun ensureModels(): File {
         val dir = root
-        listOf("bubble_detector.onnx", "det.onnx", "rec.onnx", "keys.yml").forEach { name ->
+        listOf(
+            "bubble_detector.onnx", "det.onnx", "rec.onnx", "keys.yml",
+            "korean_rec.onnx", "korean_dict.txt"
+        ).forEach { name ->
             val target = File(dir, name)
             if (!target.exists() || target.length() == 0L) {
                 context.assets.open("manga-recognition/$name").use { input ->
@@ -111,13 +114,16 @@ class MangaRecognitionEngine(private val context: Context) : AutoCloseable {
         return dir
     }
 
-    fun recognize(bitmap: Bitmap): RecognitionResult {
+    /** korean=true 使用韩文专用识别模型+字典，否则用中日英通用模型。 */
+    fun recognize(bitmap: Bitmap, korean: Boolean = false): RecognitionResult {
         val dir = ensureModels()
         val bubbles = detectBubbles(File(dir, "bubble_detector.onnx"), bitmap)
-        val lines = detectText(File(dir, "det.onnx"), File(dir, "rec.onnx"), File(dir, "keys.yml"), bitmap)
+        val recModel = if (korean) "korean_rec.onnx" else "rec.onnx"
+        val recKeys = if (korean) "korean_dict.txt" else "keys.yml"
+        val lines = detectText(File(dir, "det.onnx"), File(dir, recModel), File(dir, recKeys), bitmap)
         InpaintLogger.add(
             "识别",
-            "完成: 气泡=${bubbles.size}, 文字行=${lines.size}, " +
+            "${if (korean) "韩文" else "中日英"}识别完成: 气泡=${bubbles.size}, 文字行=${lines.size}, " +
                 "文本=${lines.joinToString(" / ") { it.text }}"
         )
         return RecognitionResult(bubbles, lines)
@@ -186,7 +192,8 @@ class MangaRecognitionEngine(private val context: Context) : AutoCloseable {
     }
 
     private fun detectText(detModel: File, recModel: File, keysFile: File, bitmap: Bitmap): List<OcrLine> {
-        val keys = keysCache ?: parseKeys(keysFile.readLines()).also { keysCache = it }
+        val keys = keysCaches[keysFile.absolutePath]
+            ?: parseKeys(keysFile.readLines()).also { keysCaches[keysFile.absolutePath] = it }
         val ratio = minOf(1f, 960f / maxOf(bitmap.width, bitmap.height))
         val w = maxOf(32, (bitmap.width * ratio / 32).roundToInt() * 32)
         val h = maxOf(32, (bitmap.height * ratio / 32).roundToInt() * 32)
@@ -274,12 +281,18 @@ class MangaRecognitionEngine(private val context: Context) : AutoCloseable {
     }
 
     private fun parseKeys(lines: List<String>): List<String> {
+        // YAML 字典（keys.yml）：character_dict: 下的 "  - xxx" 列表。
         val start = lines.indexOfFirst { it.trim() == "character_dict:" }
-        require(start >= 0) { "OCR 字典格式错误" }
-        return lines.drop(start + 1).takeWhile { it.startsWith("  - ") }.map { line ->
-            val raw = line.substring(4).trim(' ', '\t')
-            if (raw.startsWith("'") && raw.endsWith("'")) raw.substring(1, raw.lastIndex).replace("''", "'") else raw.trim('"')
+        if (start >= 0) {
+            return lines.drop(start + 1).takeWhile { it.startsWith("  - ") }.map { line ->
+                val raw = line.substring(4).trim(' ', '\t')
+                if (raw.startsWith("'") && raw.endsWith("'")) raw.substring(1, raw.lastIndex).replace("''", "'") else raw.trim('"')
+            }
         }
+        // 纯文本字典（korean_dict.txt 等）：每行一个字符，跳过空行。
+        val plain = lines.map { it.removeSuffix("\r") }.filter { it.isNotEmpty() }
+        require(plain.isNotEmpty()) { "OCR 字典格式错误" }
+        return plain
     }
 
     private fun ctc(steps: Array<FloatArray>, keys: List<String>): String {

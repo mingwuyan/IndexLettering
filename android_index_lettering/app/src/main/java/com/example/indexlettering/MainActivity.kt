@@ -336,7 +336,7 @@ class MainActivity : AppCompatActivity() {
         overlayView.onEraseRectReady = { rect ->
             btnClearResidue.text = if (rect == null) "清残" else "确定"
             if (rect != null) {
-                status("范围已画好，可拖动/拉伸调整；点「确定」清除残留")
+                status("范围已生成，可滑动移动/拉伸；点「确定」清除，点屏幕取消选中")
             }
         }
         overlayView.onEraseRectApplied = {
@@ -493,6 +493,7 @@ class MainActivity : AppCompatActivity() {
             status("在图片上拖出一个气泡框；再次点「加泡」或切换模式可取消")
         }
         bindClick(R.id.btnClearResidue) {
+            // 手动清残：涂抹出范围→生成矩形框（选中态，可滑动移动）→点此「确定」才真正清除。
             if (overlayView.pendingEraseRect != null) {
                 captureEditSnapshot()
                 overlayView.confirmEraseRect()
@@ -501,9 +502,13 @@ class MainActivity : AppCompatActivity() {
                 btnClearResidue.text = "清残"
                 status("已取消清残")
             } else {
+                if (sourceBitmap == null) {
+                    status("请先选择图片")
+                    return@bindClick
+                }
                 overlayView.startEraseRectMode()
                 btnClearResidue.text = "取消"
-                status("在图片上拖出要清除的残留范围")
+                status("在图片上涂抹要清除的范围；松手后生成矩形框，可滑动移动，点「确定」清除")
             }
         }
 
@@ -935,7 +940,7 @@ class MainActivity : AppCompatActivity() {
     private fun strokeColorLabel(color: Int): String = when (color) {
         1 -> "描边:黑"
         2 -> "描边:白"
-        else -> "描边:关"
+        else -> "描边:自动"
     }
 
     private fun applyGlobalFont(index: Int, silent: Boolean = false) {
@@ -970,10 +975,43 @@ class MainActivity : AppCompatActivity() {
         btnSelectFont.ellipsize = android.text.TextUtils.TruncateAt.END
     }
 
+    /** 按需下载楷体（约 24MB）：后台下载 + 进度条，完成后刷新字体缓存并选中。 */
+    private fun downloadKaiFont(onDone: () -> Unit) {
+        val progress = android.app.ProgressDialog(this).apply {
+            setTitle("下载楷体")
+            setMessage("正在下载霞鹜文楷（约 24MB），仅首次需要…")
+            setProgressStyle(android.app.ProgressDialog.STYLE_HORIZONTAL)
+            max = 100
+            isIndeterminate = false
+            setCancelable(false)
+            show()
+        }
+        Thread {
+            try {
+                FontDownloader.ensureFont(this) { done, total ->
+                    val pct = if (total > 0) (done * 100 / total).coerceIn(0, 100) else 0
+                    runOnUiThread { try { progress.progress = pct } catch (_: Exception) {} }
+                }
+                runOnUiThread {
+                    try { progress.dismiss() } catch (_: Exception) {}
+                    OverlayView.invalidateFonts()
+                    onDone()
+                    Toast.makeText(this, "楷体已下载，可以选用了", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Throwable) {
+                InpaintLogger.error("字体下载", e)
+                runOnUiThread {
+                    try { progress.dismiss() } catch (_: Exception) {}
+                    Toast.makeText(this, "楷体下载失败：${e.message ?: "网络错误"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
     /**
      * 增强版字体选择弹窗：
-     *  - 列表显示所有字体（内置 / 手机字体文件夹 / 导入）
-     *  - 导入字体右侧有删除按钮；内置与手机字体无删除按钮
+     *  - 列表显示所有字体（内置 / 楷体下载 / 手机字体文件夹 / 导入）
+     *  - 楷体未下载时点击触发下载；导入字体右侧有删除按钮
      *  - 底部：加粗 / 倾斜 / 导入
      */
     private fun showFontDialog() {
@@ -1044,12 +1082,39 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 val label = TextView(this).apply {
-                    text = entry.displayName
+                    text = if (entry.kind == FontManager.KIND_DOWNLOAD && !entry.downloadReady)
+                        "${entry.displayName}（点击下载 24MB）" else entry.displayName
                     textSize = 15f
                     layoutParams = LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
                     )
                     setOnClickListener {
+                        if (entry.kind == FontManager.KIND_DOWNLOAD && !entry.downloadReady) {
+                            // 未下载：触发下载，完成后刷新列表并自动选中楷体。
+                            downloadKaiFont {
+                                refreshFontEntries()
+                                fontEntries.getOrNull(idx)?.let { fresh ->
+                                    if (fresh.kind == FontManager.KIND_DOWNLOAD && fresh.downloadReady) {
+                                        selectedIndex = idx
+                                        captureEditSnapshot()
+                                        defaultFontIndex = idx
+                                        AppPrefs.setFontIndex(this@MainActivity, idx)
+                                        val tg = if (selectedBubble != null) {
+                                            page?.columns?.filter { it.bubbleId == selectedBubble!!.id }.orEmpty()
+                                        } else {
+                                            page?.columns.orEmpty()
+                                        }
+                                        tg.forEach { it.fontIndex = idx; it.fontIndexSet = true }
+                                        selectedBubble?.fontIndex = idx
+                                        selectedBubble?.fontIndexSet = true
+                                        updateFontButtonLabel()
+                                        overlayView.invalidate()
+                                    }
+                                }
+                                rebuildList()
+                            }
+                            return@setOnClickListener
+                        }
                         selectedIndex = idx
                         captureEditSnapshot()
                         defaultFontIndex = idx
@@ -1136,6 +1201,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun directionAction(dx: Int, dy: Int) {
+        // 清残框选中时，上下左右一律调整框的宽高（左/右改宽，上/下改高），
+        // 不受"尺寸档"开关影响，方便画得太宽/太窄/太高时直接用按钮微调，不用拖手柄。
+        if (overlayView.pendingEraseRect != null) {
+            // 与气泡框方向键保持一致：右变宽/左变窄，上变高/下变矮（heightDelta = -dy）。
+            overlayView.resizePendingEraseRect(dx * 4f, -dy * 4f)
+            refreshPanel()
+            return
+        }
         if (!directionModeIsSize) {
             nudge(dx * 2f, dy * 2f)
             return

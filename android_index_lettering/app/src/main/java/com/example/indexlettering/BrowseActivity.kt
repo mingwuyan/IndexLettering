@@ -465,7 +465,8 @@ class BrowseActivity : AppCompatActivity() {
                 "批量识别",
                 onConfirm = { indices, mode -> recognizeBatch(indices, force = mode == 1) },
                 dualActions = "增量识别" to "重新识别",
-                hint = "增量识别：跳过已有识别结果的图片（含识别为空）；重新识别：全部重跑并覆盖"
+                hint = "增量识别：跳过已有识别结果的图片（含识别为空）；重新识别：全部重跑并覆盖",
+                languageChoice = true
             )
         }
         findViewById<Button>(R.id.btnEraseCurrent).setOnClickListener { eraseCurrent() }
@@ -3017,7 +3018,9 @@ class BrowseActivity : AppCompatActivity() {
         hint: String = "",
         // 第三个操作按钮（放在自定义视图底部）：AlertDialog 标准三按钮已被 取消/中性/确定 占满，
         // 需要第三个并列操作时用它。回调拿到与 onConfirm 相同的 indices。
-        thirdAction: Pair<String, (List<Int>) -> Unit>? = null
+        thirdAction: Pair<String, (List<Int>) -> Unit>? = null,
+        // 识别专用：加一组「普通(中日英)/韩文」单选，选择即写入 AppPrefs，供批量与单张识别共用。
+        languageChoice: Boolean = false
     ) {
         if (items.isEmpty()) {
             toast("请先选择文件夹")
@@ -3082,6 +3085,31 @@ class BrowseActivity : AppCompatActivity() {
                     textSize = 13f
                 })
                 addView(modeGroup)
+            }
+            if (languageChoice) {
+                addView(TextView(this@BrowseActivity).apply {
+                    text = "识别语言："
+                    textSize = 13f
+                })
+                var curKorean = AppPrefs.recognizeKorean(this@BrowseActivity)
+                val langGroup = android.widget.RadioGroup(this@BrowseActivity).apply {
+                    orientation = android.widget.RadioGroup.HORIZONTAL
+                    val labels = arrayOf("普通（中日英）", "韩文")
+                    labels.forEachIndexed { li, label ->
+                        addView(android.widget.RadioButton(this@BrowseActivity).apply {
+                            id = 3000 + li
+                            text = label
+                            textSize = 14f
+                            isChecked = (li == 1) == curKorean
+                        })
+                    }
+                    setOnCheckedChangeListener { _, checkedId ->
+                        val isKo = (checkedId - 3000) == 1
+                        AppPrefs.setRecognizeKorean(this@BrowseActivity, isKo)
+                        curKorean = isKo
+                    }
+                }
+                addView(langGroup)
             }
             addView(radioGroup)
             addView(input)
@@ -3447,19 +3475,22 @@ class BrowseActivity : AppCompatActivity() {
             toast("请先选择图片")
             return
         }
-        setRecognitionStatus("识别当前: 加载模型…")
+        val korean = AppPrefs.recognizeKorean(this)
+        val langTip = if (korean) "进行韩文识别" else "进行中日英识别"
+        setRecognitionStatus("识别当前: $langTip，加载模型…")
+        InpaintLogger.add("识别", "识别当前: $langTip → ${item.name}")
         Thread {
             val t0 = System.currentTimeMillis()
             try {
                 val bitmap = decodeForRecognition(item)
                     ?: throw IllegalStateException("图片读取失败")
-                val result = recognitionEngine().recognize(bitmap)
+                val result = recognitionEngine().recognize(bitmap, korean = korean)
                 val saved = saveRecognition(item, bitmap, result)
                 bitmap.recycle()
                 val cost = InpaintLogger.elapsed(System.currentTimeMillis() - t0)
-                InpaintLogger.add("识别", "单张识别 ${item.name} 耗时 $cost")
+                InpaintLogger.add("识别", "单张识别 $langTip ${item.name} 耗时 $cost")
                 setRecognitionStatus(
-                    "识别当前: 完成，气泡=${result.bubbles.size}，文字=${result.lines.size} · 用时 $cost",
+                    "识别当前($langTip): 完成，气泡=${result.bubbles.size}，文字=${result.lines.size} · 用时 $cost",
                     lock = true
                 )
                 runOnUiThread {
@@ -3507,7 +3538,9 @@ class BrowseActivity : AppCompatActivity() {
         if (indices.isEmpty()) return
         beginBatch()
         val modeLabel = if (force) "重新识别" else "增量识别"
-        InpaintLogger.add("批量识别", "开始($modeLabel): 共 ${indices.size} 张")
+        val korean = AppPrefs.recognizeKorean(this)
+        val langTip = if (korean) "进行韩文识别" else "进行中日英识别"
+        InpaintLogger.add("批量识别", "开始($modeLabel, $langTip): 共 ${indices.size} 张")
         Thread {
             val t0 = System.currentTimeMillis()
             acquireBatchWakeLock()
@@ -3535,9 +3568,10 @@ class BrowseActivity : AppCompatActivity() {
                             )
                             return@forEach
                         }
-                        setRecognitionStatus("$modeLabel ${batchPosLabel(i)}: ${item.name}")
+                        setRecognitionStatus("$modeLabel($langTip) ${batchPosLabel(i)}: ${item.name}")
+                        InpaintLogger.add("批量识别", "$langTip → ${item.name}")
                         val bitmap = decodeForRecognition(item) ?: return@forEach
-                        val result = recognitionEngine().recognize(bitmap)
+                        val result = recognitionEngine().recognize(bitmap, korean = korean)
                         if (saveRecognition(item, bitmap, result)) ok++ else failed++
                         bitmap.recycle()
                     } catch (e: Throwable) {
@@ -5675,7 +5709,7 @@ class BrowseActivity : AppCompatActivity() {
     private fun strokeColorLabel(color: Int): String = when (color) {
         1 -> "黑"
         2 -> "白"
-        else -> "关"
+        else -> "自动"
     }
 
     private fun applyStrokeToCurrentPage() {

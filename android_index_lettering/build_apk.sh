@@ -172,13 +172,13 @@ if [ ! -f app/release.jks ]; then
     exit 1
 fi
 
-for font in SourceHanSansSC-Medium-2.otf LXGWWenKai-Regular.ttf; do
+for font in SourceHanSansSC-Medium-2.otf; do
     if [ ! -f "app/src/main/assets/fonts/$font" ]; then
         echo "错误: 缺少内置字体 app/src/main/assets/fonts/$font" >&2
         exit 1
     fi
 done
-echo "==> 签名与内置字体检查通过"
+echo "==> 签名与内置字体检查通过（楷体改为按需下载，不需内置）"
 
 if [ "$CLEAN_BUILD" = "1" ]; then
     echo "==> 清理旧构建"

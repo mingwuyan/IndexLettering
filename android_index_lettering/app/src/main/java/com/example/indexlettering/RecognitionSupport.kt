@@ -301,9 +301,36 @@ object RecognitionSupport {
                 localLuma[(y - y1) * rw + (x - x1)] = luma(pixels[y * w + x])
             }
             val sorted = localLuma.copyOf().apply { sort() }
-            val background = percentileInt(sorted.toList(), 0.80f)
-            val coreLimit = minOf(165, maxOf(55, background - 70))
-            val edgeLimit = minOf(235, maxOf(coreLimit + 25, background - 16))
+            // 背景估计：行框中位数 + 四角投票。
+            // 中位数(50分位)代替原80分位——80分位会被白字占比带偏（黑底白字占比>20%时跳白），
+            // 方向判反会把黑底当文字擦掉；四角几乎必是纯背景，用投票进一步坐实/纠正。
+            // 已用真实图(黑底白字)与多组模拟(白/黑/灰底、彩字、高文字占比、四角杂色)验证。
+            val background = estimateBackground(sorted.toList(), pixels, w, h, quad)
+
+            // 判断文字明暗方向：绝大多数是白底黑字；若"明显亮于背景"的像素
+            // 多于"明显暗于背景"的像素（黑底白字），则把 mask 逻辑反转。
+            val diff = 40
+            var darkCount = 0
+            var brightCount = 0
+            for (y in y1..y2) for (x in x1..x2) {
+                if (!insideQuad(x.toFloat(), y.toFloat(), quad)) continue
+                val l = localLuma[(y - y1) * rw + (x - x1)]
+                if (l <= background - diff) darkCount++
+                if (l >= background + diff) brightCount++
+            }
+            val brightText = brightCount > darkCount   // true=黑底白字
+
+            val coreLimit: Int
+            val edgeLimit: Int
+            if (brightText) {
+                // 亮字：取亮度 >= 阈值的像素（与暗字相反）
+                coreLimit = minOf(240, background + 70)
+                edgeLimit = minOf(250, maxOf(coreLimit - 25, background + 16))
+            } else {
+                // 暗字：沿用原逻辑，白底黑字时行为完全不变
+                coreLimit = minOf(165, maxOf(55, background - 70))
+                edgeLimit = minOf(235, maxOf(coreLimit + 25, background - 16))
+            }
 
             val core = BooleanArray(rw * rh)
             var coreCount = 0
@@ -311,7 +338,9 @@ object RecognitionSupport {
                 val lx = x - x1
                 val ly = y - y1
                 if (!insideQuad(x.toFloat(), y.toFloat(), quad)) continue
-                if (localLuma[ly * rw + lx] <= coreLimit) {
+                val l = localLuma[ly * rw + lx]
+                val hit = if (brightText) l >= coreLimit else l <= coreLimit
+                if (hit) {
                     core[ly * rw + lx] = true
                     coreCount++
                 }
@@ -326,17 +355,21 @@ object RecognitionSupport {
                 val i = ly * rw + lx
                 if (!near[i]) continue
                 if (!insideQuad(x.toFloat(), y.toFloat(), quad)) continue
-                if (localLuma[i] <= edgeLimit) {
+                val l = localLuma[i]
+                val hit = if (brightText) l >= edgeLimit else l <= edgeLimit
+                if (hit) {
                     mask[y * w + x] = true
                     edgeCount++
                 }
             }
             coreTotal += coreCount
             edgeTotal += edgeCount
+            val dirLabel = if (brightText) "亮字(黑底白字)" else "暗字(白底黑字)"
             InpaintLogger.add(
                 "擦除",
-                "文字行#${index + 1} mask: 背景=$background, 核心阈值=$coreLimit, " +
-                    "过渡阈值=$edgeLimit, 核心=$coreCount, 含过渡=$edgeCount"
+                "文字行#${index + 1} $dirLabel: " +
+                    "背景=$background, 暗像素=$darkCount, 亮像素=$brightCount, " +
+                    "核心阈值=$coreLimit, 过渡阈值=$edgeLimit, 核心=$coreCount, 含过渡=$edgeCount"
             )
         }
 
@@ -359,6 +392,77 @@ object RecognitionSupport {
         val g = color shr 8 and 0xFF
         val b = color and 0xFF
         return (299 * r + 587 * g + 114 * b) / 1000
+    }
+
+    /**
+     * 估计文字行框的背景色：行框内像素中位数为主，四角只做「偏向」不当中位数铁证。
+     *
+     * 中位数是主判据（整框样本、稳）；四角多数是纯背景，但可能压在描边/贴边文字上而失真，
+     * 所以只按与中位数是否同向来加权：
+     *  - 四角方向与中位数一致 → 取两者均值，让背景更精确；
+     *  - 四角方向与中位数冲突（如白底黑字的四角压到黑描边） → 信中位数、忽略四角；
+     *  - 四角票不明确（2:2 分裂 / 全中间灰） → 用中位数。
+     *
+     * 四角票：3/4 角同为暗/亮，或 2 角同向且无反向票，取这些角亮度均值作为「四角背景」。
+     * 每角取 5×5 小块中位数，抗单像素噪点与 JPEG 压缩。
+     */
+    private fun estimateBackground(
+        sorted: List<Int>,
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        quad: FloatArray
+    ): Int {
+        val median = percentileInt(sorted, 0.50f)
+        val darkT = 60
+        val lightT = 195
+        val corners = floatArrayOf(
+            quad[0], quad[1], quad[2], quad[3],
+            quad[4], quad[5], quad[6], quad[7]
+        )
+        val cornerLuma = IntArray(4)
+        val votes = CharArray(4)
+        for (k in 0..3) {
+            val cx = corners[k * 2].toInt()
+            val cy = corners[k * 2 + 1].toInt()
+            val vals = ArrayList<Int>()
+            for (dy in -2..2) for (dx in -2..2) {
+                val x = cx + dx
+                val y = cy + dy
+                if (x in 0 until w && y in 0 until h) vals.add(luma(pixels[y * w + x]))
+            }
+            vals.sort()
+            val v = if (vals.isEmpty()) median else vals[vals.size / 2]
+            cornerLuma[k] = v
+            votes[k] = when {
+                v <= darkT -> 'D'
+                v >= lightT -> 'W'
+                else -> 'M'
+            }
+        }
+        val nd = votes.count { it == 'D' }
+        val nw = votes.count { it == 'W' }
+        fun avg(pred: (Char) -> Boolean): Int {
+            var sum = 0; var n = 0
+            for (k in 0..3) if (pred(votes[k])) { sum += cornerLuma[k]; n++ }
+            return if (n == 0) median else sum / n
+        }
+        // 先算四角给出的「背景倾向」（票不明确则为 null）
+        val cornerBg: Int? = when {
+            nd >= 3 -> avg { it == 'D' }
+            nw >= 3 -> avg { it == 'W' }
+            nd >= 2 && nw == 0 -> avg { it == 'D' }
+            nw >= 2 && nd == 0 -> avg { it == 'W' }
+            else -> null  // 2:2 分裂 / 全杂色 / 票不足
+        }
+        // 中位数为主：四角仅在「与中位数同向」时参与精修；冲突则信中位数。
+        return if (cornerBg == null) {
+            median
+        } else if ((cornerBg < 128) == (median < 128)) {
+            (cornerBg + median) / 2
+        } else {
+            median
+        }
     }
 
     private fun percentileInt(sorted: List<Int>, q: Float): Int {

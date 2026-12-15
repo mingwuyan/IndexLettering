@@ -17,26 +17,35 @@ object FontManager {
     const val KIND_BUILTIN = 0
     const val KIND_DEVICE = 1
     const val KIND_IMPORTED = 2
+    const val KIND_DOWNLOAD = 3   // 按需下载的字体（楷体）
 
     data class FontEntry(
         val name: String,
         val kind: Int,
         val assetPath: String? = null,   // 内置字体用
-        val filePath: String? = null,     // 设备字体 / 导入字体用
+        val filePath: String? = null,     // 设备字体 / 下载字体 / 导入字体用
         val fileName: String? = null      // 导入字体在私有目录的文件名（用于删除）
     ) {
         val removable: Boolean get() = kind == KIND_IMPORTED
+        /** 下载型字体：当前文件是否已就绪 */
+        val downloadReady: Boolean get() = kind == KIND_DOWNLOAD && filePath != null && File(filePath).isFile
         /** 界面显示用：纯字体名，去掉“黑体：/导入：”等前缀 */
         val displayName: String get() = name.substringAfter("：", name)
     }
 
     private data class Builtin(val name: String, val assetPath: String)
+    // 黑体保留内置；楷体改为按需下载，固定占 index 1，保证 fontIndex 下标稳定。
     private val builtins = listOf(
-        Builtin("黑体：思源黑体 Medium", "fonts/SourceHanSansSC-Medium-2.otf"),
-        Builtin("楷体：霞鹜文楷", "fonts/LXGWWenKai-Regular.ttf")
+        Builtin("黑体：思源黑体 Medium", "fonts/SourceHanSansSC-Medium-2.otf")
     )
+    private const val KAI_NAME = "楷体：霞鹜文楷"
+    private const val KAI_FILE = "LXGWWenKai-Regular.ttf"
 
     private val fontExts = setOf("ttf", "otf", "ttc")
+
+    /** 下载字体目录 */
+    fun downloadedFontDir(context: Context): File =
+        File(context.filesDir, "downloaded-fonts").apply { if (!exists()) mkdirs() }
 
     /** APP 私有字体目录 */
     fun importedDir(context: Context): File =
@@ -46,12 +55,20 @@ object FontManager {
     fun deviceFontDir(): File =
         File(Environment.getExternalStoragePublicDirectory("Download"), "Fonts")
 
-    /** 全部字体条目，顺序稳定 */
+    /** 全部字体条目，顺序稳定：黑体(0) -> 楷体下载(1) -> 设备 -> 导入 */
     fun entries(context: Context): List<FontEntry> {
         val result = mutableListOf<FontEntry>()
         builtins.forEach {
             result.add(FontEntry(it.name, KIND_BUILTIN, assetPath = it.assetPath))
         }
+        // 楷体下载条目：固定 index 1；filePath 指向下载目标，未下载时 typefaceAt 会回退黑体。
+        result.add(
+            FontEntry(
+                KAI_NAME,
+                KIND_DOWNLOAD,
+                filePath = File(downloadedFontDir(context), KAI_FILE).absolutePath
+            )
+        )
         // 设备字体文件夹
         runCatching {
             val dir = deviceFontDir()
@@ -97,6 +114,15 @@ object FontManager {
         val base: Typeface = try {
             when {
                 e.assetPath != null -> Typeface.createFromAsset(context.applicationContext.assets, e.assetPath)
+                e.kind == KIND_DOWNLOAD && e.filePath != null && File(e.filePath).isFile ->
+                    Typeface.createFromFile(e.filePath)
+                e.kind == KIND_DOWNLOAD -> {
+                    // 楷体未下载：回退到内置黑体（index 0），保证中文正常显示。
+                    val heiti = list.firstOrNull { it.kind == KIND_BUILTIN }
+                    if (heiti?.assetPath != null) {
+                        Typeface.createFromAsset(context.applicationContext.assets, heiti.assetPath)
+                    } else Typeface.DEFAULT
+                }
                 e.filePath != null -> Typeface.createFromFile(e.filePath)
                 else -> Typeface.DEFAULT
             }

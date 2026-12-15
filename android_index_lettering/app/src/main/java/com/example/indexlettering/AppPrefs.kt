@@ -19,6 +19,7 @@ object AppPrefs {
     private const val KEY_LINE_SCALE_2X = "line_scale_2x"
     private const val KEY_MODE = "editor_mode"
     private const val KEY_RECOGNIZE_PANEL_OPEN = "recognize_panel_open"
+    private const val KEY_RECOGNIZE_KOREAN = "recognize_korean"
     private const val KEY_LLM_BASE_URL = "llm_base_url"
     private const val KEY_LLM_API_KEY = "llm_api_key"
     private const val KEY_LLM_MODEL = "llm_model"
@@ -348,6 +349,18 @@ object AppPrefs {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_RECOGNIZE_PANEL_OPEN, open)
+            .apply()
+    }
+
+    /** 识别语言：true=韩文专用模型，false=中日英通用模型 */
+    fun recognizeKorean(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RECOGNIZE_KOREAN, false)
+
+    fun setRecognizeKorean(context: Context, korean: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_RECOGNIZE_KOREAN, korean)
             .apply()
     }
 

@@ -47,13 +47,10 @@ class OverlayView @JvmOverloads constructor(
             sharedTypefaces?.let {
                 if (cachedFontCount == entries.size) return it
             }
-            val list = entries.map { e ->
+            // 统一走 FontManager.typefaceAt：楷体未下载时回退黑体，口径与字体选择一致。
+            val list = entries.indices.map { i ->
                 try {
-                    when {
-                        e.assetPath != null -> Typeface.createFromAsset(context.applicationContext.assets, e.assetPath)
-                        e.filePath != null -> Typeface.createFromFile(e.filePath)
-                        else -> Typeface.DEFAULT
-                    }
+                    FontManager.typefaceAt(context, i, bold = false, italic = false)
                 } catch (_: Exception) {
                     Typeface.DEFAULT
                 }
@@ -66,6 +63,8 @@ class OverlayView @JvmOverloads constructor(
 
     var bitmap: Bitmap? = null
     var page: PageIndex? = null
+    /** 自动描边：按气泡背景明暗解析出的等效描边色缓存（key=bubbleId），换图/换页时清空 */
+    private val autoStrokeCache = mutableMapOf<Int, Int>()
     var mode: Int = MODE_BUBBLE
     var readOnly: Boolean = false
     /** 浏览界面：展开字管理栏时显示所有气泡框与字号 */
@@ -152,6 +151,15 @@ class OverlayView @JvmOverloads constructor(
         style = Paint.Style.FILL
         color = Color.WHITE
     }
+    /** 清残涂抹轨迹画笔（跟随手指的粗线）。strokeWidth 会在绘制时按 scale 动态设置。 */
+    private val strokePreviewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#1976D2")
+        strokeWidth = 10f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        alpha = 220
+    }
 
     private val typefaces: List<Typeface> get() = sharedTypefaces(context)
 
@@ -232,6 +240,8 @@ class OverlayView @JvmOverloads constructor(
 
     private var previewStart: FloatArray? = null
     private var previewEnd: FloatArray? = null
+    /** 清残涂抹轨迹（image 坐标点：x0,y0,x1,y1,...），松手后取其外接矩形。 */
+    private val eraseStroke = ArrayList<Float>()
 
     private var panning = false
     private var panMoved = false
@@ -285,6 +295,7 @@ class OverlayView @JvmOverloads constructor(
     fun setData(bitmap: Bitmap?, page: PageIndex?) {
         this.bitmap = bitmap
         this.page = page
+        autoStrokeCache.clear()
         clearSelection()
         resetView()
     }
@@ -300,6 +311,7 @@ class OverlayView @JvmOverloads constructor(
         onEraseRectReady?.invoke(null)
         previewStart = null
         previewEnd = null
+        eraseStroke.clear()
         dragStartColumns.clear()
         invalidate()
     }
@@ -315,6 +327,8 @@ class OverlayView @JvmOverloads constructor(
         createBubbleMode = false
         createEraseMode = true
         pendingEraseRect = null
+        eraseStroke.clear()
+        onEraseRectReady?.invoke(null)
         selectedBubble = null
         selectedColumn = null
         invalidate()
@@ -325,7 +339,38 @@ class OverlayView @JvmOverloads constructor(
         pendingEraseRect = null
         previewStart = null
         previewEnd = null
+        eraseStroke.clear()
         dragMode = 0
+        invalidate()
+    }
+
+    /** 点屏幕空白处：取消当前选中的清残框（仅取消选中，不删除已确认的清残）。 */
+    fun dismissEraseRect() {
+        if (pendingEraseRect != null) {
+            pendingEraseRect = null
+            eraseStroke.clear()
+            onEraseRectReady?.invoke(null)
+            invalidate()
+        }
+    }
+
+    /** 与 resizeBubble 同口径：按宽高增量以中心扩缩选中清残框。widthDelta 右加左减，heightDelta 上正下负。 */
+    fun resizePendingEraseRect(widthDelta: Float, heightDelta: Float) {
+        val erase = pendingEraseRect ?: return
+        val r = erase.bbox
+        val cx = (r[0] + r[2]) / 2f
+        val cy = (r[1] + r[3]) / 2f
+        val maxW = page?.width?.toFloat() ?: bitmap?.width?.toFloat() ?: (r[2] - r[0])
+        val maxH = page?.height?.toFloat() ?: bitmap?.height?.toFloat() ?: (r[3] - r[1])
+        val w = (r[2] - r[0] + widthDelta).coerceIn(12f, maxW)
+        val h = (r[3] - r[1] + heightDelta).coerceIn(12f, maxH)
+        var left = cx - w / 2f
+        var top = cy - h / 2f
+        if (left < 0f) left = 0f
+        if (top < 0f) top = 0f
+        if (left + w > maxW) left = maxW - w
+        if (top + h > maxH) top = maxH - h
+        erase.bbox = floatArrayOf(left, top, left + w, top + h)
         invalidate()
     }
 
@@ -707,6 +752,7 @@ class OverlayView @JvmOverloads constructor(
         invalidate()
         return target.eraseRects.last()
     }
+
 
     private fun sampleEraseColor(rect: FloatArray): Int {
         val source = bitmap ?: return Color.WHITE
@@ -1463,7 +1509,85 @@ class OverlayView @JvmOverloads constructor(
                 max(p1[0], p2[0]), max(p1[1], p2[1]), previewPaint
             )
         }
+        // 清残涂抹轨迹：画一条连续跟随手指的线（drawLines 每两点画一段会断开，
+        // 这里用 Path 逐点相连保证轨迹连续可见），并实时画出外接矩形。
+        if (eraseStroke.size >= 2) {
+            strokePreviewPaint.strokeWidth = 10f / max(0.01f, scale)
+            val strokePath = android.graphics.Path()
+            strokePath.moveTo(eraseStroke[0], eraseStroke[1])
+            var pi = 2
+            while (pi + 1 < eraseStroke.size) {
+                strokePath.lineTo(eraseStroke[pi], eraseStroke[pi + 1])
+                pi += 2
+            }
+            canvas.drawPath(strokePath, strokePreviewPaint)
+            var ex0 = Float.MAX_VALUE; var ey0 = Float.MAX_VALUE
+            var ex1 = -Float.MAX_VALUE; var ey1 = -Float.MAX_VALUE
+            var i = 0
+            while (i + 1 < eraseStroke.size) {
+                val x = eraseStroke[i]; val y = eraseStroke[i + 1]
+                if (x < ex0) ex0 = x
+                if (y < ey0) ey0 = y
+                if (x > ex1) ex1 = x
+                if (y > ey1) ey1 = y
+                i += 2
+            }
+            if (ex1 > ex0 && ey1 > ey0) {
+                canvas.drawRect(ex0, ey0, ex1, ey1, previewPaint)
+            }
+        }
         canvas.restore()
+    }
+
+    /**
+     * 解析列的最终描边色：手动档(1/2)原样返回；自动档(0)按所在气泡背景明暗决定——
+     * 深底→白字黑边(1)，浅底→黑字白边(2)。用气泡框内像素亮度的中位数判断背景，
+     * 天然抗少量文字/网点干扰；按 bubbleId 缓存，换图/换页清空。
+     */
+    private fun resolveStrokeColor(c: ColumnItem): Int {
+        if (c.strokeColor != 0) return c.strokeColor
+        val bid = c.bubbleId
+        autoStrokeCache[bid]?.let { return it }
+        val bmp = bitmap
+        val bubble = page?.bubbles?.firstOrNull { it.id == bid }
+        val result = if (bmp == null || bubble == null) {
+            2 // 无法判断时回退浅底黑字（与原 0 档一致）
+        } else {
+            val r = bubbleRect(bubble)
+            val x0 = max(0f, floor(r[0])).toInt()
+            val y0 = max(0f, floor(r[1])).toInt()
+            val x1 = min(bmp.width.toFloat(), ceil(r[2])).toInt()
+            val y1 = min(bmp.height.toFloat(), ceil(r[3])).toInt()
+            val w = x1 - x0
+            val h = y1 - y0
+            if (w <= 0 || h <= 0) {
+                2
+            } else {
+                // 步进采样，控制采样量（最多约 64×64）。
+                val stepX = maxOf(1, w / 64)
+                val stepY = maxOf(1, h / 64)
+                val samples = ArrayList<Int>()
+                var yy = y0
+                while (yy < y1) {
+                    var xx = x0
+                    while (xx < x1) {
+                        val p = bmp.getPixel(xx, yy)
+                        val l = ((p shr 16 and 0xFF) * 0.299 +
+                                (p shr 8 and 0xFF) * 0.587 +
+                                (p and 0xFF) * 0.114).toInt()
+                        samples.add(l)
+                        xx += stepX
+                    }
+                    yy += stepY
+                }
+                samples.sort()
+                val median = if (samples.isEmpty()) 255 else samples[samples.size / 2]
+                // 深底(中位亮度<128)→白字黑边=1；浅底→黑字白边=2
+                if (median < 128) 1 else 2
+            }
+        }
+        autoStrokeCache[bid] = result
+        return result
     }
 
     private fun columnRect(c: ColumnItem): FloatArray {
@@ -1496,7 +1620,11 @@ class OverlayView @JvmOverloads constructor(
         if (!showSelection) return
         pendingEraseRect?.let { rect ->
             canvas.drawRect(rect.bbox[0], rect.bbox[1], rect.bbox[2], rect.bbox[3], previewPaint)
-            handlePoints(rect.bbox).forEach { p -> canvas.drawCircle(p[0], p[1], 7f, handlePaint) }
+            // 拖动/拉伸框时隐藏 8 个红点，避免遮挡看清真实范围；松手后自动恢复。
+            val erasingMoving = dragMode in 3..4
+            if (!erasingMoving) {
+                handlePoints(rect.bbox).forEach { p -> canvas.drawCircle(p[0], p[1], 7f, handlePaint) }
+            }
         }
         if (mode == MODE_BUBBLE) {
             selectedBubble?.let { bubble ->
@@ -1690,21 +1818,25 @@ class OverlayView @JvmOverloads constructor(
         val glyphPivotY: Float,
         val bubbleRotation: Float,
         val bubblePivotX: Float,
-        val bubblePivotY: Float
+        val bubblePivotY: Float,
+        val effStrokeColor: Int,
+        val effStrokeWidth: Int
     )
 
     private fun paintText(canvas: Canvas, draw: GlyphDraw, strokePass: Boolean) {
         val c = draw.column
         textPaint.textSize = draw.textSize
         textPaint.typeface = draw.typeface
+        val sc = draw.effStrokeColor
+        val sw = draw.effStrokeWidth
         if (strokePass) {
-            if (c.strokeColor == 0 || c.strokeWidth <= 0) return
+            if (sc == 0 || sw <= 0) return
             textPaint.style = Paint.Style.STROKE
-            textPaint.color = if (c.strokeColor == 1) Color.BLACK else Color.WHITE
-            textPaint.strokeWidth = (c.strokeWidth * 2).toFloat()
+            textPaint.color = if (sc == 1) Color.BLACK else Color.WHITE
+            textPaint.strokeWidth = (sw * 2).toFloat()
         } else {
             textPaint.style = Paint.Style.FILL
-            textPaint.color = if (c.strokeColor == 1) Color.WHITE else Color.BLACK
+            textPaint.color = if (sc == 1) Color.WHITE else Color.BLACK
             textPaint.strokeWidth = 0f
         }
         canvas.drawText(draw.glyph, draw.x, draw.y, textPaint)
@@ -1740,6 +1872,9 @@ class OverlayView @JvmOverloads constructor(
     ) {
         val text = c.text
         if (text.isEmpty()) return
+        // 描边色解析：手动档原样，自动档按气泡背景明暗；自动档原本宽度多为 0，补默认 1 才能画出描边。
+        val effStrokeColor = resolveStrokeColor(c)
+        val effStrokeWidth = if (c.strokeColor == 0 && c.strokeWidth <= 0) 1 else c.strokeWidth
         val rect = columnRect(c)
         val x1 = rect[0]
         val y1 = rect[1]
@@ -1855,7 +1990,8 @@ class OverlayView @JvmOverloads constructor(
                     GlyphDraw(
                         glyph, x, y, c, size, typeface,
                         scaleX, centerX, glyphRotation, centerX, centerY,
-                        bubbleRotation, bubblePivotX, bubblePivotY
+                        bubbleRotation, bubblePivotX, bubblePivotY,
+                        effStrokeColor, effStrokeWidth
                     )
                 )
                 cursor += advances[i]
@@ -1885,7 +2021,8 @@ class OverlayView @JvmOverloads constructor(
                     GlyphDraw(
                         glyph, cellX1 + (cellWidth - glyphWidth) / 2f, baseline, c, size, typeface,
                         scaleX, cellX1, 0f, 0f, 0f,
-                        bubbleRotation, bubblePivotX, bubblePivotY
+                        bubbleRotation, bubblePivotX, bubblePivotY,
+                        effStrokeColor, effStrokeWidth
                     )
                 )
             }
@@ -1990,7 +2127,8 @@ class OverlayView @JvmOverloads constructor(
                 GlyphDraw(
                     glyph, x, renderBaseline, c, renderSize, typeface,
                     1f, cursor, 0f, 0f, 0f,
-                    bubbleRotation, bubblePivotX, bubblePivotY
+                    bubbleRotation, bubblePivotX, bubblePivotY,
+                    effStrokeColor, effStrokeWidth
                 )
             )
             cursor += advances[i]
@@ -2067,44 +2205,53 @@ class OverlayView @JvmOverloads constructor(
         if (createEraseMode) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    previewStart = floatArrayOf(imageX, imageY)
-                    previewEnd = previewStart!!.copyOf()
+                    eraseStroke.clear()
+                    eraseStroke.add(imageX); eraseStroke.add(imageY)
                     invalidate()
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (previewStart != null) {
-                        previewEnd = floatArrayOf(imageX, imageY)
-                        invalidate()
+                    // 记录涂抹点（跳过距离过近的点，减少冗余）。
+                    val size = eraseStroke.size
+                    if (size >= 2) {
+                        val lx = eraseStroke[size - 2]
+                        val ly = eraseStroke[size - 1]
+                        if (kotlin.math.hypot(imageX - lx, imageY - ly) >= 3f / scale) {
+                            eraseStroke.add(imageX); eraseStroke.add(imageY)
+                        }
                     }
+                    invalidate()
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    val start = previewStart
-                    val end = previewEnd
-                    if (start != null && end != null) {
+                    if (eraseStroke.size >= 2) {
                         val source = bitmap!!
-                        val rect = floatArrayOf(
-                            min(start[0], end[0]).coerceIn(0f, source.width.toFloat()),
-                            min(start[1], end[1]).coerceIn(0f, source.height.toFloat()),
-                            max(start[0], end[0]).coerceIn(0f, source.width.toFloat()),
-                            max(start[1], end[1]).coerceIn(0f, source.height.toFloat())
-                        )
-                        if (rect[2] - rect[0] >= 16f && rect[3] - rect[1] >= 16f) {
+                        var ex0 = Float.MAX_VALUE; var ey0 = Float.MAX_VALUE
+                        var ex1 = -Float.MAX_VALUE; var ey1 = -Float.MAX_VALUE
+                        var i = 0
+                        while (i + 1 < eraseStroke.size) {
+                            val x = eraseStroke[i].coerceIn(0f, source.width.toFloat())
+                            val y = eraseStroke[i + 1].coerceIn(0f, source.height.toFloat())
+                            if (x < ex0) ex0 = x
+                            if (y < ey0) ey0 = y
+                            if (x > ex1) ex1 = x
+                            if (y > ey1) ey1 = y
+                            i += 2
+                        }
+                        val rect = floatArrayOf(ex0, ey0, ex1, ey1)
+                        if (rect[2] - rect[0] >= 8f && rect[3] - rect[1] >= 8f) {
                             pendingEraseRect = EraseRect(rect, sampleEraseColor(rect))
                             onEraseRectReady?.invoke(pendingEraseRect)
                         }
                     }
-                    previewStart = null
-                    previewEnd = null
+                    eraseStroke.clear()
                     createEraseMode = false
                     invalidate()
                     performClick()
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    previewStart = null
-                    previewEnd = null
+                    eraseStroke.clear()
                     createEraseMode = false
                     invalidate()
                     return true
@@ -2378,13 +2525,13 @@ class OverlayView @JvmOverloads constructor(
                         dragStartBox = r.copyOf()
                         return true
                     }
-                    if (imageX in r[0]..r[2] && imageY in r[1]..r[3]) {
-                        dragMode = 3
-                        dragStartX = imageX
-                        dragStartY = imageY
-                        dragStartBox = r.copyOf()
-                        return true
-                    }
+                    // 框处于选中态时，点框内或框外都进入移动框模式（像移动文字一样跟手），
+                    // 不在框外按下时落入 panning 去平移图片。点一下（未滑动）由 ACTION_UP 取消选中。
+                    dragMode = 3
+                    dragStartX = imageX
+                    dragStartY = imageY
+                    dragStartBox = r.copyOf()
+                    return true
                 }
                 val bubble = selectedBubble
                 if (mode == MODE_BUBBLE && bubble != null) {
@@ -2493,7 +2640,15 @@ class OverlayView @JvmOverloads constructor(
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (dragMode in 3..4) {
                     dragMode = 0
-                    onEraseRectReady?.invoke(pendingEraseRect)
+                    // 框选中态下点一下（几乎没移动）= 取消选中、让框消失；
+                    // 滑动过则保留框的新位置。ACTION_CANCEL 不当作点击。
+                    if (event.actionMasked == MotionEvent.ACTION_UP &&
+                        abs(viewX - downX) + abs(viewY - downY) <= 8f
+                    ) {
+                        dismissEraseRect()
+                    } else {
+                        onEraseRectReady?.invoke(pendingEraseRect)
+                    }
                     performClick()
                     return true
                 }
@@ -2513,6 +2668,12 @@ class OverlayView @JvmOverloads constructor(
                         invalidate()
                     }
                     if (!panMoved && event.actionMasked == MotionEvent.ACTION_UP) {
+                        // 有选中的清残框时，点一下屏幕（框外空白）先取消选中；之后再滑动才是移动图片。
+                        if (pendingEraseRect != null) {
+                            dismissEraseRect()
+                            performClick()
+                            return true
+                        }
                         if (lineMaskMode) {
                             val source = bitmap
                             val ix = imageX.toInt().coerceIn(0, (source?.width ?: 1) - 1)
