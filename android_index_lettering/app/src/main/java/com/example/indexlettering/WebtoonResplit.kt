@@ -177,14 +177,20 @@ object WebtoonResplit {
         val rows = mutableListOf<Int>()
         var runStart = -1
         var last = -1
+        // 忽略左右各 5% 的列：有些漫画自带左右边框，边框像素会破坏"整行一致"，
+        // 导致白/黑线锚点被误否决。只用中间 90% 判定，兼容性更高。
+        val sideSkip = (w * 0.05f).toInt()
+        val left = sideSkip
+        val right = w - sideSkip
 
         for (y in 0 until h) {
             bmp.getPixels(px, 0, w, 0, y, w, 1)
-            // 逐像素判定整行：either 全行都"够白"，or 全行都"够黑"。
-            // 只要有一个像素既不够白也不够黑（或反向色），这条线就不算锚点。
+            // 逐像素判定整行：either 中间90%都"够白"，or 中间90%都"够黑"。
+            // 只要有一个像素既不够白也不够黑（或反向色），这条线就不算锚点；
+            // 左右各 5% 的边框/杂色不参与判定。
             var allWhite = true
             var allBlack = true
-            for (x in 0 until w) {
+            for (x in left until right) {
                 val c = px[x]
                 val a = (c shr 24) and 0xFF
                 if (a < 250) { allWhite = false; allBlack = false; break }

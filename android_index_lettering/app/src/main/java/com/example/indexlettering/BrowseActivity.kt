@@ -195,6 +195,8 @@ class BrowseActivity : AppCompatActivity() {
     private var exportEnhanced = false
     /** 批量导出图片格式：默认 JPG（省空间），可切 PNG（无损）。 */
     private var exportUseJpeg = true
+    /** 压缩包导出格式：true=CBZ（漫画阅读器），false=ZIP。两者打包逻辑相同，仅扩展名/MIME 不同。 */
+    private var exportAsCbz = false
     /** 高清化倍率：2 或 4，决定用哪个模型。 */
     private var enhanceScale = 2
     /** 批量导出实际要处理的图片下标列表：全量或仅当前一张。 */
@@ -1445,6 +1447,7 @@ class BrowseActivity : AppCompatActivity() {
             "只导出当前 · 2倍高清",
             "只导出当前 · 4倍高清",
             "导出 ZIP",
+            "导出 CBZ（漫画格式）",
             "导出 PDF",
             "条漫重分导出（按章节重切，不切气泡）"
         )
@@ -1492,9 +1495,10 @@ class BrowseActivity : AppCompatActivity() {
                     enhanceScale = 4
                     prepareEnhanceAndExport()
                 }
-                6 -> prepareCbzExport()
-                7 -> preparePdfExport()
-                8 -> prepareWebtoonResplit()
+                6 -> { exportAsCbz = false; prepareCbzExport() }
+                7 -> { exportAsCbz = true; prepareCbzExport() }
+                8 -> preparePdfExport()
+                9 -> prepareWebtoonResplit()
             }
         }
     }
@@ -1649,11 +1653,18 @@ class BrowseActivity : AppCompatActivity() {
 
     // ---------------- ZIP 打包（导出 zip 文件，不分享） ----------------
 
-    /** ZIP 输出文件名：与选中文件夹同级，形如 "文件夹名.zip"。 */
-    private fun cbzFileName(): String = sanitizeFolderName(folderName) + ".zip"
+    /** 压缩包输出文件名：与选中文件夹同级，ZIP 形如 "文件夹名.zip"，CBZ 形如 "文件夹名.cbz"。 */
+    private fun cbzFileName(): String = sanitizeFolderName(folderName) + if (exportAsCbz) ".cbz" else ".zip"
+
+    /** 压缩包 MIME：CBZ 用漫画专用类型，ZIP 用标准 zip 类型。 */
+    private fun archiveMime(): String = if (exportAsCbz) "application/vnd.comicbook+zip" else "application/zip"
+
+    /** 压缩包格式名，用于状态提示。 */
+    private fun archiveLabel(): String = if (exportAsCbz) "CBZ" else "ZIP"
 
     private fun prepareCbzExport() {
-        setBatchStatus("正在准备 ZIP 打包…")
+        val label = archiveLabel()
+        setBatchStatus("正在准备 $label 打包…")
         beginBatch()
         Thread {
             acquireBatchWakeLock()
@@ -1670,8 +1681,8 @@ class BrowseActivity : AppCompatActivity() {
             if (output == null) {
                 runOnUiThread {
                     releaseBatchWakeLock()
-                    toast("无法创建 ZIP 文件，请检查存储权限或改用其他目录")
-                    setBatchStatus("ZIP 打包失败：无法创建文件", sticky = true)
+                    toast("无法创建 $label 文件，请检查存储权限或改用其他目录")
+                    setBatchStatus("$label 打包失败：无法创建文件", sticky = true)
                 }
                 endBatch()
                 return@Thread
@@ -1686,7 +1697,7 @@ class BrowseActivity : AppCompatActivity() {
                 for ((i, item) in ordered.withIndex()) {
                     if (batchCancelled.get()) break
                     runOnUiThread {
-                        setBatchStatus("打包 ZIP ${batchPosLabel(items.indexOf(item))} · ${item.name}")
+                        setBatchStatus("打包 $label ${batchPosLabel(items.indexOf(item))} · ${item.name}")
                     }
                     val bmp = renderPageForExport(item, surface)
                     if (bmp != null) {
@@ -1716,8 +1727,8 @@ class BrowseActivity : AppCompatActivity() {
             val cancelled = batchCancelled.get()
             runOnUiThread {
                 statusLocked = true
-                setBatchStatus(if (cancelled) "✓ ZIP 导出已取消" else "✓ ZIP 导出完成：$ok/$total 张", sticky = true)
-                toast(if (cancelled) "ZIP 导出已取消" else "ZIP 导出完成 $ok/$total 张：${resultPath ?: "未知路径"}")
+                setBatchStatus(if (cancelled) "✓ $label 导出已取消" else "✓ $label 导出完成：$ok/$total 张", sticky = true)
+                toast(if (cancelled) "$label 导出已取消" else "$label 导出完成 $ok/$total 张：${resultPath ?: "未知路径"}")
                 endBatch()
                 showCurrent()
             }
@@ -1766,7 +1777,7 @@ class BrowseActivity : AppCompatActivity() {
         val parent = folderTree?.parentFile
         if (parent != null) {
             try {
-                val doc = resolveOutputDocument(parent, name, "application/zip")
+                val doc = resolveOutputDocument(parent, name, archiveMime())
                 if (doc != null) {
                     val stream = contentResolver.openOutputStream(doc.uri, "wt")
                     if (stream != null) return CbzOutput(ZipOutputStream(stream), doc.uri, doc.name)
@@ -1780,7 +1791,7 @@ class BrowseActivity : AppCompatActivity() {
             return try {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, name)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                    put(MediaStore.Downloads.MIME_TYPE, archiveMime())
                     put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                 }
                 val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
